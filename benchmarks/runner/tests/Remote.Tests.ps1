@@ -82,6 +82,27 @@ function Read-GenericCredential { }"
         $started | Should -Match '-Dev -Label smoke -Shard 1/1 -Scenario calc -Trials 1'
     }
 
+    It 'passes a pinned product tag and -NoNoise to a dev run, and refuses a tag that is not vX.Y.Z' {
+        Invoke-Remote @('start', '-Dev', '-Label', 'pilot', '-Product', 'v0.8', '-Ref', $FakeHead) | Should -Match "isn't a release tag"
+        Remove-Item (Join-Path $TestDrive 'started.txt') -ErrorAction SilentlyContinue
+        Invoke-Remote @('start', '-Dev', '-Label', 'pilot', '-Scenario', 'calc', '-Product', 'v0.8.0', '-NoNoise', '-Ref', $FakeHead) | Out-Null
+        Invoke-Poll | Out-Null
+        $ack = Get-Content -Raw (Join-Path $Control 'boxes\box-1\ack.json') | ConvertFrom-Json
+        $ack.ok | Should -BeTrue -Because $ack.message
+        $deadline = (Get-Date).AddSeconds(20)
+        while (-not (Test-Path (Join-Path $TestDrive 'started.txt')) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 200 }
+        $started = Get-Content -Raw (Join-Path $TestDrive 'started.txt')
+        $started | Should -Match '-Product v0\.8\.0'
+        $started | Should -Match '-NoNoise'
+    }
+
+    It 'refuses -Product on a box whose control code predates it' {
+        $hbPath = Join-Path $Control 'boxes\box-1\heartbeat.json'
+        $old = Get-Content -Raw $hbPath | ConvertFrom-Json; $old.features = @($old.features | Where-Object { $_ -ne 'product-pin' }); $old | ConvertTo-Json | Set-Content $hbPath
+        Invoke-Remote @('start', '-Dev', '-Label', 'pilot', '-Product', 'v0.8.0', '-Ref', $FakeHead) | Should -Match 'too old for product-pin'
+        Invoke-Poll | Out-Null
+    }
+
     It 'answers each command once' {
         $before = (Get-Item (Join-Path $Control 'boxes\box-1\ack.json')).LastWriteTimeUtc
         Start-Sleep -Milliseconds 50
@@ -287,5 +308,47 @@ exit `$code
     It 'splits a comma list of boxes and refuses a box that never checked in' {
         Invoke-Remote @('validate', '-Box', 'box-1,box-9', '-Suite', 'tasks', '-Label', 'x', '-Ref', $FakeHead) | Should -Match 'No box named box-9'
         Join-Path $Control 'boxes\box-1,box-9' | Should -Not -Exist
+    }
+}
+
+Describe 'Exporting a run shard remotely' {
+    BeforeAll {
+        Invoke-Poll | Out-Null
+        Copy-Item (Join-Path $Bench 'export-results.ps1') (Join-Path $FakeRepo 'benchmarks\export-results.ps1') -Force
+        Remove-Item (Join-Path $BoxHome 'active-run.json') -ErrorAction SilentlyContinue
+        $shard = Join-Path $BoxHome 'runs\dev-pilot\shard-1'
+        foreach ($f in 'attempts\row-1-1\results.json', 'attempts\row-1-1\events.jsonl', 'attempts\row-1-1\app\results.json', 'attempts\row-1-1\app\App.csproj', 'trials\x.json', 'shard-manifest.json', 'plan.json', 'interventions.log') {
+            New-Item -ItemType Directory -Force (Split-Path (Join-Path $shard $f)) | Out-Null; Set-Content (Join-Path $shard $f) '{}' }
+        function Send-Raw($CmdArgs) {
+            [ordered]@{ id = [guid]::NewGuid().ToString('n'); action = 'export'; args = $CmdArgs; at = (Get-Date).ToUniversalTime().ToString('o') } | ConvertTo-Json | Set-Content (Join-Path $Control 'boxes\box-1\command.json')
+            Invoke-Poll | Out-Null
+            Get-Content -Raw (Join-Path $Control 'boxes\box-1\ack.json') | ConvertFrom-Json
+        }
+    }
+
+    It 'zips the shard''s result files, attempts included, into reports, without app folders' {
+        Invoke-Remote @('export', '-Box', 'box-1', '-Dev', '-Label', 'pilot') | Out-Null
+        Invoke-Poll | Out-Null
+        $ack = Get-Content -Raw (Join-Path $Control 'boxes\box-1\ack.json') | ConvertFrom-Json
+        $ack.ok | Should -BeTrue -Because $ack.message
+        $ack.message | Should -Match 'Exported 5 files to reports\\box-1-export-dev-pilot-shard-1\.zip \(.+ KB\)'
+        $zip = [IO.Compression.ZipFile]::OpenRead((Join-Path $Control 'reports\box-1-export-dev-pilot-shard-1.zip'))
+        try { $names = @($zip.Entries | ForEach-Object { $_.FullName -replace '\\', '/' } | Sort-Object) } finally { $zip.Dispose() }
+        $names | Should -Be @('attempts/row-1-1/results.json', 'interventions.log', 'plan.json', 'shard-manifest.json', 'trials/x.json')
+        Invoke-Remote @('export', '-Box', 'box-1', '-Dev', '-Label', 'pilot', '-IncludeLogs') | Out-Null
+        Invoke-Poll | Out-Null
+        $zip = [IO.Compression.ZipFile]::OpenRead((Join-Path $Control 'reports\box-1-export-dev-pilot-shard-1.zip'))
+        try { $names = @($zip.Entries | ForEach-Object { $_.FullName -replace '\\', '/' }) } finally { $zip.Dispose() }
+        $names | Should -Contain 'attempts/row-1-1/events.jsonl'
+    }
+
+    It 'refuses a shard that is not on the box' {
+        (Send-Raw ([ordered]@{ runId = 'dev-pilot'; shard = 2 })).message | Should -Match 'No run folder runs\\dev-pilot\\shard-2'
+    }
+
+    It 'refuses a run id that leaves the runs folder' {
+        $ack = Send-Raw ([ordered]@{ runId = '..\box-home'; shard = 1 })
+        $ack.ok | Should -BeFalse
+        $ack.message | Should -Match "isn't a run folder name"
     }
 }

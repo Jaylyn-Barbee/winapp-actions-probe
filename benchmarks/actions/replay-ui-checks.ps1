@@ -43,6 +43,9 @@ if (-not (Test-Path (Join-Path $DotnetDir 'dotnet.exe'))) { throw "No benchmark 
 # The harness builds and launches apps with the benchmark's .NET first on PATH (it sets DOTNET_ROOT from it).
 $env:PATH = "$DotnetDir;$WinappDir;" + (($env:PATH -split ';' | Where-Object { $_ -and $_.TrimEnd('\') -notmatch '\\dotnet$' }) -join ';')
 $env:DOTNET_ROOT = $DotnetDir; $env:DOTNET_MULTILEVEL_LOOKUP = '0'
+# Restore into a folder of the replay's own, so the machine's NuGet cache (whose newest Windows SDK Build Tools is a pin)
+# never gets the packages these apps pull in.
+$env:NUGET_PACKAGES = Join-Path $Out 'nuget-packages'
 Write-Host "dotnet: $(& dotnet --version); winapp: $(& winapp --version | Select-Object -Last 1)"
 
 if (-not (Test-Path (Join-Path $apps 'node_modules\tsx'))) {

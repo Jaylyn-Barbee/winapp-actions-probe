@@ -94,7 +94,8 @@ if ($env:WINAPP_BENCH_COPILOT_TOKEN) {
 } else { Write-Warning 'No WINAPP_BENCH_COPILOT_TOKEN: trials will have no Copilot sign-in. Fine for -PlanOnly and checker validation only.' }
 
 # --- The lane id every trial records -------------------------------------------------------------------------------
-$lane = "actions-$($image.os)-$($image.version)"
+# The trial schema allows only lowercase letters, digits and hyphens in a lane id.
+$lane = ("actions-$($image.os)-$($image.version)" -replace '[^a-z0-9-]', '-').ToLowerInvariant()
 [ordered]@{ box = $lane; setupHash = $null; hostedImage = $image; preparedAt = (Get-Date).ToUniversalTime().ToString('o') } |
     ConvertTo-Json | Set-Content (Join-Path $StateDir 'box.json') -Encoding utf8NoBOM
 Write-Host "Prepared lane $lane."

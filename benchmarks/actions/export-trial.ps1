@@ -20,6 +20,8 @@ if (Test-Path $runs) {
     $skipDirs = @('bin', 'obj', '.vs', 'node_modules', 'packages', 'AppPackages', 'AppX')
     robocopy $runs (Join-Path $Out 'runs') /E /XD @skipDirs /XF *.dll *.exe *.pdb *.msix *.msixbundle *.appx *.nupkg *.winmd /NFL /NDL /NJH /NJS /NP | Out-Null
     if ($LASTEXITCODE -ge 8) { throw "Copying the run folder failed (robocopy exit $LASTEXITCODE)." }
+    # robocopy exits 1 to 7 on success; don't let that become this script's exit code.
+    $global:LASTEXITCODE = 0
 }
 
 $secret = $env:WINAPP_BENCH_SECRET
@@ -56,3 +58,4 @@ foreach ($zip in Get-ChildItem $Out -Filter *.zip -File) {
 $left = @(Get-ChildItem $Out -Recurse -File | Where-Object { $_.Extension -ne '.zip' -and (Test-Contains ([IO.File]::ReadAllBytes($_.FullName))) })
 if ($left) { throw "The token is still in $($left.Count) file(s); not uploading." }
 Write-Host "Removed the token from $redacted file(s) and deleted $removed binary file(s) that contained it."
+exit 0

@@ -32,7 +32,8 @@ function Read-Lane([string]$Path, [string]$Name) {
         if (-not $byKey.ContainsKey($key) -or $byKey[$key].t.attempt -lt $t.attempt) { $byKey[$key] = @{ t = $t; r = ($res ? (Get-Content -Raw $res.FullName | ConvertFrom-Json) : $null) } }
     }
     foreach ($f in Get-ChildItem $roots -Recurse -Filter *.json -File | Where-Object { $_.Directory.Name -ne 'package' -and $_.Name -ne 'trial.v2.json' }) {
-        try { $t = Get-Content -Raw $f.FullName | ConvertFrom-Json } catch { continue }
+        try { $t = Get-Content -Raw $f.FullName | ConvertFrom-Json -NoEnumerate } catch { continue }
+        if ($null -eq $t -or $t -is [array]) { continue }
         if (-not ($t.PSObject.Properties['schemaVersion'] -and $t.schemaVersion -eq 2 -and $t.PSObject.Properties['planRow'])) { continue }
         $key = "$($t.scenario)|$($t.model)|$($t.setup)|$($t.trial)"
         if (-not $byKey.ContainsKey($key)) { $byKey[$key] = @{ t = $t; r = $null } }

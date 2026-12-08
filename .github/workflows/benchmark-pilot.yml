@@ -15,7 +15,7 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: Dry run. Prepares each runner and runs run.ps1's setup and checks, but no agent, no token, no credits.
+        description: Dry run. Prepares each runner and runs run.ps1 end to end with the harness's test runner in place of the agent (a stand-in trial file, validated and packaged like a real one). No token, no credits.
         type: boolean
         default: true
       track:
@@ -155,7 +155,7 @@ jobs:
         run: |
           $a = @{ Dev = $true; Label = $env:LABEL; Product = $env:PRODUCT; Track = $env:TRACK; Scenario = $env:SCENARIO; Model = $env:MODEL
             Setup = $env:SETUP; Trials = [int]$env:TRIALS; NoNoise = $true; Shard = "$($env:TRIAL)/$($env:TRIALS)" }
-          if ($env:DRY_RUN -eq 'true') { $a.PreflightOnly = $true }
+          if ($env:DRY_RUN -eq 'true') { $a.Runner = (Resolve-Path 'benchmarks/runner/tests/fake-runner.ps1').Path }
           ./benchmarks/run.ps1 @a
 
       - name: Export the trial without the token
@@ -174,7 +174,7 @@ jobs:
 
   summarize:
     needs: [plan, trial]
-    if: always() && needs.plan.result == 'success' && !inputs.dry_run
+    if: always() && needs.plan.result == 'success'
     runs-on: windows-2025
     timeout-minutes: 15
     defaults:
@@ -195,4 +195,6 @@ jobs:
       - name: One table, one runner image and the box run's pins, or nothing
         env:
           PLUGINS_COMMIT: ${{ needs.plan.outputs.plugins_commit }}
-        run: ./benchmarks/actions/summarize-pilot.ps1 -From results -PluginsCommit $env:PLUGINS_COMMIT
+          DRY_RUN: ${{ inputs.dry_run }}
+        # A dry run's stand-in trials record placeholder versions, so only a real run checks the pins.
+        run: ./benchmarks/actions/summarize-pilot.ps1 -From results -PluginsCommit $env:PLUGINS_COMMIT -NoPinCheck:($env:DRY_RUN -eq 'true')

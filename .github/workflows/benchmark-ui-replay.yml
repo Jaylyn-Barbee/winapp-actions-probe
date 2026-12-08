@@ -35,6 +35,10 @@ jobs:
           REPEAT: ${{ inputs.repeat }}
         run: ./benchmarks/actions/replay-ui-checks.ps1 -Out replay -Label hosted-runner -Repeat ([int]$env:REPEAT) -ExportPackagesTo replay/packages.zip
 
+      - name: Which packages each app restored
+        if: always()
+        run: ./benchmarks/actions/restored-packages.ps1 -Path replay/apps -Label hosted-runner -Json replay/restored-packages.json | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
+
       - name: Upload
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -43,5 +47,6 @@ jobs:
           path: |
             replay/replay.jsonl
             replay/replay.md
+            replay/restored-packages.json
             replay/packages.zip
           if-no-files-found: warn

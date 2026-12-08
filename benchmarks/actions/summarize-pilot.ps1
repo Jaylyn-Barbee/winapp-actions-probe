@@ -45,6 +45,8 @@ $judgeCfg = (Get-Content -Raw (Join-Path $PSScriptRoot '..\runner\run-config.jso
 $want = [ordered]@{ copilotCli = $pins.copilotCli; dotnetSdk = @($pins.dotnetSdks)[0]; windowsSdkBuildTools = $pins.windowsSdkBuildTools }
 $pinProblems = @(if (-not $NoPinCheck) { foreach ($t in $trials) {
         foreach ($k in $want.Keys) { if ("$($t.fingerprint.$k)" -ne "$($want[$k])") { "$($t.scenario) $($t.setup) #$($t.trial): $k is $($t.fingerprint.$k), not $($want[$k])" } }
+        $rtGap = @(@($pins.PSObject.Properties['dotnetRuntimes']?.Value) | Where-Object { $_ -and $t.machine.PSObject.Properties['dotnetRuntimes'] -and $_ -notin @($t.machine.dotnetRuntimes) })
+        if ($rtGap) { "$($t.scenario) $($t.setup) #$($t.trial): .NET desktop runtime $($rtGap -join ', ') missing" }
         if ($PluginsCommit -and "$($t.fingerprint.plugins.winapp)" -ne $PluginsCommit) { "$($t.scenario) $($t.setup) #$($t.trial): plugins from $($t.fingerprint.plugins.winapp), not $PluginsCommit" }
         $judge = $judgeCfg.byAgentModel.PSObject.Properties[$t.model]?.Value ?? $judgeCfg.default
         if ($t.PSObject.Properties['judge'] -and "$($t.judge.model)" -ne $judge) { "$($t.scenario) $($t.setup) #$($t.trial): judged by $($t.judge.model), not $judge" }

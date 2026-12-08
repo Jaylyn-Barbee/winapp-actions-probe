@@ -49,6 +49,12 @@ foreach ($sdk in @($runnerProfile.pins.dotnetSdks)) {
     # dotnet-install.ps1 throws when it fails; the pin check below confirms the exact SDK list.
     & $installer -Version $sdk -InstallDir $dotnetRoot -NoPath
 }
+# The Windows desktop runtimes runner-profile.json pins (each includes Microsoft.NETCore.App), as setup-runner.ps1 adds
+# them on a box, so an app built for .NET 8, 9 or 10 without a bundled runtime can launch.
+$arch = $env:PROCESSOR_ARCHITECTURE -eq 'ARM64' ? 'arm64' : 'x64'
+foreach ($rt in @($runnerProfile.pins.PSObject.Properties['dotnetRuntimes']?.Value | Where-Object { $_ })) {
+    & $installer -Runtime windowsdesktop -Version $rt -InstallDir $dotnetRoot -Architecture $arch -NoPath
+}
 
 # --- Windows SDK Build Tools in the NuGet cache (what winapp and the tasks harness use) --------------------------
 $buildTools = $runnerProfile.pins.windowsSdkBuildTools
@@ -72,9 +78,13 @@ if ($buildTools) {
 # --- Every pin this job controls, checked before any credit is spent --------------------------------------------------
 $sdks = @(& (Join-Path $dotnetRoot 'dotnet.exe') --list-sdks | ForEach-Object { ($_ -split ' ')[0] })
 if ((($sdks | Sort-Object) -join ',') -ne ((@($runnerProfile.pins.dotnetSdks) | Sort-Object) -join ',')) { throw "The benchmark's .NET has SDKs $($sdks -join ', '); runner-profile.json pins $($runnerProfile.pins.dotnetSdks -join ', ')." }
+Import-Module (Join-Path $repo 'benchmarks\runner\lib\DevBox.psm1') -Force
+$runtimes = @((Get-BenchDotnet -StateDir $StateDir).runtimes)
+$runtimeGap = Get-DotnetRuntimeMismatch -Have $runtimes -Pins @($runnerProfile.pins.PSObject.Properties['dotnetRuntimes']?.Value)
+if ($runtimeGap) { throw $runtimeGap }
 $copilotPin = (Get-Content -Raw (Join-Path $repo 'benchmarks\apps\package.json') | ConvertFrom-Json).overrides.'@github/copilot'
 if ($copilotPin -ne $runnerProfile.pins.copilotCli) { throw "benchmarks\apps\package.json pins Copilot CLI $copilotPin; runner-profile.json pins $($runnerProfile.pins.copilotCli)." }
-Write-Host "Pins: .NET $($sdks -join ', '), Build Tools $buildTools, Copilot CLI $copilotPin (run.ps1 refuses a copilot.exe that reports another version)."
+Write-Host "Pins: .NET SDK $($sdks -join ', '), desktop runtimes $($runtimes -join ', '), Build Tools $buildTools, Copilot CLI $copilotPin (run.ps1 refuses a copilot.exe that reports another version)."
 
 # --- Developer Mode, as the repo's own UI test job sets it --------------------------------------------------------
 reg add 'HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock' /t REG_DWORD /v AllowDevelopmentWithoutDevLicense /d 1 /f | Out-Null

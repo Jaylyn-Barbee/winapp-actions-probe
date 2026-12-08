@@ -16,6 +16,16 @@ $r.session = [ordered]@{
 $r.inputDesktop = [Probe.Win32]::InputDesktopName()
 $r.foregroundPidAtStart = [Probe.Win32]::ForegroundPid()
 $r.foregroundProcessAtStart = (Get-Process -Id $r.foregroundPidAtStart -ErrorAction SilentlyContinue).ProcessName
+# Experiment: on windows-11-arm a web-app host (WWAHost, for example a first-sign-in screen) held the foreground in
+# earlier runs, and no other window could take it. Close it and see whether focus then works.
+if ($r.foregroundProcessAtStart -eq 'WWAHost') {
+    $wwa = Get-Process -Id $r.foregroundPidAtStart -ErrorAction SilentlyContinue
+    $r.wwaHostApp = try { ((Get-CimInstance Win32_Process -Filter "ProcessId=$($wwa.Id)").CommandLine) } catch { $null }
+    Stop-Process -Id $wwa.Id -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 2
+    $r.closedForegroundHolder = $true
+    $r.foregroundProcessAfterClose = (Get-Process -Id ([Probe.Win32]::ForegroundPid()) -ErrorAction SilentlyContinue).ProcessName
+}
 $r.idleMsAtStart = [Probe.Win32]::IdleMs()
 $r.screen = "$([Probe.Win32]::GetSystemMetrics(0))x$([Probe.Win32]::GetSystemMetrics(1))"
 $desk = Get-ItemProperty 'HKCU:\Control Panel\Desktop' -ErrorAction SilentlyContinue

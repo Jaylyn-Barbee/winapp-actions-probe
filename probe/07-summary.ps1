@@ -13,6 +13,7 @@ $rows = [ordered]@{
     'Desktop unlocked (input desktop)' = "$($desk.inputDesktop); screen $($desk.screen); session $($desk.session.thisProcess)"
     'Window drawn on screen' = & $yn $desk.screenCopy.looksDrawn
     'App can take foreground' = & $yn $desk.foregroundIsAppAfterSet
+    'Foreground holder at start (closed if WWAHost)' = "$($desk.foregroundProcessAtStart)$(if ($desk.closedForegroundHolder) { " closed; then $($desk.foregroundProcessAfterClose); app: $($desk.wwaHostApp)" })"
     'Real keyboard input arrives (SendKeys)' = & $yn $desk.uiaTypingArrived
     'winapp ui screenshot' = & $yn ($desk.winappUi.screenshot.exit -eq 0)
     'winapp ui send-keys arrives' = & $yn $desk.winappUi.sendKeysArrived

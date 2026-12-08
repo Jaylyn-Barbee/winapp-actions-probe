@@ -46,8 +46,8 @@ $dotnetRoot = Join-Path $StateDir 'dotnet'
 $installer = Join-Path $env:RUNNER_TEMP 'dotnet-install.ps1'
 Invoke-WebRequest 'https://dot.net/v1/dotnet-install.ps1' -OutFile $installer
 foreach ($sdk in @($runnerProfile.pins.dotnetSdks)) {
+    # dotnet-install.ps1 throws when it fails; the pin check below confirms the exact SDK list.
     & $installer -Version $sdk -InstallDir $dotnetRoot -NoPath
-    if ($LASTEXITCODE) { throw ".NET SDK $sdk did not install (exit $LASTEXITCODE)." }
 }
 
 # --- Windows SDK Build Tools in the NuGet cache (what winapp and the tasks harness use) --------------------------

@@ -6,7 +6,11 @@
 .EXAMPLE
     pwsh benchmarks\actions\summarize-pilot.ps1 -From results
 #>
-param([Parameter(Mandatory)][string]$From)
+param(
+    [Parameter(Mandatory)][string]$From,
+    # The commit the plugins under test came from (the -Product tag's commit). Empty: not checked.
+    [string]$PluginsCommit
+)
 $ErrorActionPreference = 'Stop'
 $work = Join-Path ([IO.Path]::GetTempPath()) "pilot-summary-$PID"
 New-Item -ItemType Directory -Force $work | Out-Null
@@ -31,7 +35,19 @@ foreach ($g in $trials | Group-Object scenario, model, setup) {
 }
 $lanes = @($trials | ForEach-Object { $_.machine.box } | Sort-Object -Unique)
 $prints = @($trials | ForEach-Object { $_.fingerprint.hash } | Sort-Object -Unique)
+# Every version a box run pins (runner-profile.json), as each trial recorded it.
+$pins = (Get-Content -Raw (Join-Path $PSScriptRoot '..\runner-profile.json') | ConvertFrom-Json).pins
+# The judge run-config.json assigns each agent model, as run.ps1 does.
+$judgeCfg = (Get-Content -Raw (Join-Path $PSScriptRoot '..\runner\run-config.json') | ConvertFrom-Json).judge
+$want = [ordered]@{ copilotCli = $pins.copilotCli; dotnetSdk = @($pins.dotnetSdks)[0]; windowsSdkBuildTools = $pins.windowsSdkBuildTools }
+$pinProblems = @(foreach ($t in $trials) {
+        foreach ($k in $want.Keys) { if ("$($t.fingerprint.$k)" -ne "$($want[$k])") { "$($t.scenario) $($t.setup) #$($t.trial): $k is $($t.fingerprint.$k), not $($want[$k])" } }
+        if ($PluginsCommit -and "$($t.fingerprint.plugins.winapp)" -ne $PluginsCommit) { "$($t.scenario) $($t.setup) #$($t.trial): plugins from $($t.fingerprint.plugins.winapp), not $PluginsCommit" }
+        $judge = $judgeCfg.byAgentModel.PSObject.Properties[$t.model]?.Value ?? $judgeCfg.default
+        if ($t.PSObject.Properties['judge'] -and "$($t.judge.model)" -ne $judge) { "$($t.scenario) $($t.setup) #$($t.trial): judged by $($t.judge.model), not $judge" }
+    })
 $problems = @(
+    if ($pinProblems) { "Versions differ from a box run's pins: $($pinProblems -join '; ')." }
     if ($lanes.Count -gt 1) { "Trials ran on $($lanes.Count) runner images ($($lanes -join ', ')). One run must use one image; start a new run." }
     if ($prints.Count -gt 1) { "Trials have $($prints.Count) different version fingerprints. One run must use one set of versions." }
 )

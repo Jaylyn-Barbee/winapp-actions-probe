@@ -1,18 +1,23 @@
 name: Benchmark pilot (GitHub-hosted runners)
 
-# DRAFT. Runs real AI agents and spends AI credits. Don't run it until the team has agreed to use GitHub Actions
-# for the benchmark (see the evaluation report). Manual start only; it never runs on pushes, pull requests or a
-# schedule, and it refuses to run anywhere but microsoft/winappCli.
+# Runs real AI agents and spends AI credits. Manual start only; it never runs on pushes, pull requests or a schedule,
+# and it refuses to run in forks or in any repository but the two listed in the plan job.
 #
 # One trial per job: each trial gets a fresh runner, so no trial can see another's files, installs or settings.
-# Results are dev data (run.ps1 -Dev) and are never published.
+# Results are dev data (run.ps1 -Dev) and are never published. Workflow logs and artifacts are public in a public
+# repository; the export step removes the Copilot token from every file before upload.
 #
 # Needs, once, from a repository admin:
 #   - an environment named "benchmark" with required reviewers, holding the secret BENCHMARK_COPILOT_TOKEN:
 #     a fine-grained token whose only permission is Copilot Requests, owned by the account whose Copilot credits pay.
+#   - an environment named "benchmark-dryrun" with no secrets, for dry runs.
 on:
   workflow_dispatch:
     inputs:
+      dry_run:
+        description: Dry run. Prepares each runner and runs run.ps1's setup and checks, but no agent, no token, no credits.
+        type: boolean
+        default: true
       track:
         description: app-builds (works today) or skill-scenarios (needs tasks\run.ps1 -Isolation Runner first)
         type: choice
@@ -39,13 +44,13 @@ on:
         type: string
         default: v0.8.0
       max_credits:
-        description: The credit cap you got approved. The run refuses to start when its estimate is higher.
+        description: The credit cap you got approved. The run refuses to start when its estimate is higher. Ignored in a dry run.
         type: number
-        required: true
+        default: 900
       max_parallel:
         description: Trials running at once
         type: number
-        default: 10
+        default: 9
 
 permissions:
   contents: read
@@ -57,25 +62,28 @@ concurrency:
 
 jobs:
   plan:
-    if: github.repository == 'microsoft/winappCli' && !github.event.repository.fork
+    if: (github.repository == 'microsoft/winappCli' || github.repository == 'Jaylyn-Barbee/winapp-actions-probe') && !github.event.repository.fork
     runs-on: windows-2025
-    timeout-minutes: 15
+    timeout-minutes: 20
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
       credits: ${{ steps.plan.outputs.credits }}
       image_version: ${{ steps.image.outputs.image_version }}
+      plugins_commit: ${{ steps.product.outputs.commit }}
     defaults:
       run:
         shell: pwsh
     steps:
-      - name: Checkout
+      - name: Checkout (with tags, for the release under test)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Plan one job per trial
         id: plan
         env:
+          DRY_RUN: ${{ inputs.dry_run }}
           TRACK: ${{ inputs.track }}
           SCENARIOS: ${{ inputs.scenarios }}
           MODELS: ${{ inputs.models }}
@@ -84,8 +92,19 @@ jobs:
           MAX_CREDITS: ${{ inputs.max_credits }}
           RUN_KEY: ${{ github.run_id }}
         run: |
-          ./benchmarks/actions/plan-matrix.ps1 -Track $env:TRACK -Scenario $env:SCENARIOS -Model $env:MODELS -Setup $env:SETUPS `
-            -Trials ([int]$env:TRIALS) -MaxCredits ([double]$env:MAX_CREDITS) -RunKey $env:RUN_KEY
+          $a = @{ Track = $env:TRACK; Scenario = $env:SCENARIOS; Model = $env:MODELS; Setup = $env:SETUPS; Trials = [int]$env:TRIALS; RunKey = $env:RUN_KEY }
+          if ($env:DRY_RUN -eq 'true') { $a.DryRun = $true } else { $a.MaxCredits = [double]$env:MAX_CREDITS }
+          ./benchmarks/actions/plan-matrix.ps1 @a
+
+      - name: Record the plugins commit under test
+        id: product
+        env:
+          PRODUCT: ${{ inputs.product }}
+        run: |
+          $commit = git rev-parse --verify "refs/tags/$($env:PRODUCT)^{commit}"
+          if ($LASTEXITCODE) { throw "Tag $env:PRODUCT doesn't exist." }
+          "commit=$commit" | Add-Content $env:GITHUB_OUTPUT
+          "Plugins and winapp under test: $env:PRODUCT ($commit). Harness: $(git rev-parse HEAD)." | Add-Content $env:GITHUB_STEP_SUMMARY
 
       # Every trial job must get this same image; one that doesn't stops before spending credits.
       - name: Record the runner image this run uses
@@ -100,7 +119,8 @@ jobs:
     runs-on: windows-2025
     # A trial's own limit is 60 build minutes plus judging; well under GitHub's 6-hour job limit.
     timeout-minutes: 150
-    environment: benchmark
+    # Dry runs use an environment with no secrets and no reviewers, so no token can reach them.
+    environment: ${{ inputs.dry_run && 'benchmark-dryrun' || 'benchmark' }}
     strategy:
       fail-fast: false
       max-parallel: ${{ fromJSON(inputs.max_parallel) }}
@@ -123,6 +143,7 @@ jobs:
 
       - name: Run one trial
         env:
+          DRY_RUN: ${{ inputs.dry_run }}
           PRODUCT: ${{ inputs.product }}
           TRACK: ${{ inputs.track }}
           TRIALS: ${{ inputs.trials }}
@@ -132,20 +153,28 @@ jobs:
           TRIAL: ${{ matrix.trial }}
           LABEL: ${{ matrix.label }}
         run: |
-          ./benchmarks/run.ps1 -Dev -Label $env:LABEL -Product $env:PRODUCT -Track $env:TRACK -Scenario $env:SCENARIO `
-            -Model $env:MODEL -Setup $env:SETUP -Trials ([int]$env:TRIALS) -NoNoise -Shard "$($env:TRIAL)/$($env:TRIALS)"
+          $a = @{ Dev = $true; Label = $env:LABEL; Product = $env:PRODUCT; Track = $env:TRACK; Scenario = $env:SCENARIO; Model = $env:MODEL
+            Setup = $env:SETUP; Trials = [int]$env:TRIALS; NoNoise = $true; Shard = "$($env:TRIAL)/$($env:TRIALS)" }
+          if ($env:DRY_RUN -eq 'true') { $a.PreflightOnly = $true }
+          ./benchmarks/run.ps1 @a
+
+      - name: Export the trial without the token
+        if: always()
+        env:
+          WINAPP_BENCH_SECRET: ${{ secrets.BENCHMARK_COPILOT_TOKEN }}
+        run: ./benchmarks/actions/export-trial.ps1 -Out export
 
       - name: Upload the trial
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: trial-${{ matrix.label }}-${{ matrix.trial }}
-          path: C:\winapp-bench\out\
+          path: export/
           if-no-files-found: warn
 
   summarize:
     needs: [plan, trial]
-    if: always() && needs.plan.result == 'success'
+    if: always() && needs.plan.result == 'success' && !inputs.dry_run
     runs-on: windows-2025
     timeout-minutes: 15
     defaults:
@@ -163,5 +192,7 @@ jobs:
           pattern: trial-*
           path: results
 
-      - name: One table, and one runner image or nothing
-        run: ./benchmarks/actions/summarize-pilot.ps1 -From results
+      - name: One table, one runner image and the box run's pins, or nothing
+        env:
+          PLUGINS_COMMIT: ${{ needs.plan.outputs.plugins_commit }}
+        run: ./benchmarks/actions/summarize-pilot.ps1 -From results -PluginsCommit $env:PLUGINS_COMMIT

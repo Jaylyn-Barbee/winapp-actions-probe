@@ -17,7 +17,9 @@ param(
     [string[]]$Setup = @('barebones', 'cli-only', 'cli-plus-skills'),
     [ValidateRange(1, 10)][int]$Trials = 3,
     # The credit cap the person starting the run approved. The run refuses to start when the estimate is higher.
-    [Parameter(Mandatory)][double]$MaxCredits,
+    [double]$MaxCredits,
+    # A setup check that runs no agent (run.ps1 -PreflightOnly with no token): no credits, so no cap.
+    [switch]$DryRun,
     # Makes run labels unique per workflow run (the run id).
     [Parameter(Mandatory)][string]$RunKey
 )
@@ -26,7 +28,9 @@ $ErrorActionPreference = 'Stop'
 foreach ($n in 'Scenario', 'Model', 'Setup') { Set-Variable $n @((Get-Variable $n -ValueOnly) | ForEach-Object { $_ -split ',' } | ForEach-Object Trim | Where-Object { $_ }) }
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $config = Get-Content -Raw (Join-Path $repo 'benchmarks\runner\run-config.json') | ConvertFrom-Json
-$credits = Get-Content -Raw (Join-Path $PSScriptRoot 'credits-per-trial.json') | ConvertFrom-Json -AsHashtable
+Import-Module (Join-Path $PSScriptRoot 'Credits.psm1') -Force
+$credits = Get-CreditTable
+if (-not $DryRun -and -not $PSBoundParameters.ContainsKey('MaxCredits')) { throw '-MaxCredits is required for a run that spends credits.' }
 
 if ($Track -eq 'skill-scenarios' -and -not (Get-Command (Join-Path $repo 'benchmarks\tasks\run.ps1')).Parameters.ContainsKey('Isolation')) {
     throw 'Skill scenarios run each trial in Windows Sandbox, which GitHub-hosted runners do not have. They need tasks\run.ps1 -Isolation Runner (not built yet; see the evaluation report).'
@@ -47,9 +51,15 @@ $entries = foreach ($s in $Scenario) { foreach ($m in $Model) { foreach ($st in 
 $entries = @($entries)
 if (-not $entries.Count) { throw 'The inputs select no trials.' }
 if ($entries.Count -gt 256) { throw "$($entries.Count) trials; a GitHub Actions matrix holds at most 256 jobs. Split the run." }
-$estimate = [Math]::Round(($entries | ForEach-Object { [double]$credits[$Track][$_.model] } | Measure-Object -Sum).Sum)
-Write-Host "$($entries.Count) trials, about $estimate credits (cap $MaxCredits)."
-if ($estimate -gt $MaxCredits) { throw "The estimate ($estimate credits) is over the approved cap ($MaxCredits). Raise the cap only with approval, or pick fewer trials." }
+# Agent credits (a measured mean for the cell when there is one) plus the judge allowance; see credits-per-trial.json.
+$estimate = [Math]::Round(($entries | ForEach-Object { Get-TrialCredits -Table $credits -Track $Track -Scenario $_.scenario -Model $_.model -Setup $_.setup -WithJudge } | Measure-Object -Sum).Sum)
+if ($DryRun) {
+    $estimate = 0
+    Write-Host "$($entries.Count) jobs, dry run: setup checks only, no agent, no credits."
+} else {
+    Write-Host "$($entries.Count) trials, about $estimate credits including the judge (cap $MaxCredits)."
+    if ($estimate -gt $MaxCredits) { throw "The estimate ($estimate credits) is over the approved cap ($MaxCredits). Raise the cap only with approval, or pick fewer trials." }
+}
 
 $matrix = @{ include = $entries } | ConvertTo-Json -Depth 4 -Compress
 if ($env:GITHUB_OUTPUT) { "matrix=$matrix", "credits=$estimate" | Add-Content $env:GITHUB_OUTPUT }

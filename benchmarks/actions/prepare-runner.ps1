@@ -59,7 +59,22 @@ if ($buildTools) {
         Set-Content (Join-Path $fetch 'fetch.csproj') -Encoding utf8NoBOM
     & (Join-Path $dotnetRoot 'dotnet.exe') restore (Join-Path $fetch 'fetch.csproj') --nologo -v q
     if ($LASTEXITCODE) { throw "Microsoft.Windows.SDK.BuildTools $buildTools did not download (exit $LASTEXITCODE)." }
+    # winapp and the tasks harness use the newest version in the cache, so a newer one the image cached must go
+    # (this runner is thrown away after the job).
+    $cache = Join-Path ($env:NUGET_PACKAGES ? $env:NUGET_PACKAGES : (Join-Path $env:USERPROFILE '.nuget\packages')) 'microsoft.windows.sdk.buildtools'
+    foreach ($d in @(Get-ChildItem $cache -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^\d+(\.\d+){1,3}$' -and [version]$_.Name -gt [version]$buildTools })) {
+        Write-Host "Removing newer cached Build Tools $($d.Name)"; Remove-Item $d.FullName -Recurse -Force
+    }
+    $newest = @(Get-ChildItem $cache -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^\d+(\.\d+){1,3}$' } | Sort-Object { [version]$_.Name } -Descending)[0].Name
+    if ($newest -ne $buildTools) { throw "The newest cached Build Tools is $newest, not the pinned $buildTools." }
 }
+
+# --- Every pin this job controls, checked before any credit is spent --------------------------------------------------
+$sdks = @(& (Join-Path $dotnetRoot 'dotnet.exe') --list-sdks | ForEach-Object { ($_ -split ' ')[0] })
+if ((($sdks | Sort-Object) -join ',') -ne ((@($runnerProfile.pins.dotnetSdks) | Sort-Object) -join ',')) { throw "The benchmark's .NET has SDKs $($sdks -join ', '); runner-profile.json pins $($runnerProfile.pins.dotnetSdks -join ', ')." }
+$copilotPin = (Get-Content -Raw (Join-Path $repo 'benchmarks\apps\package.json') | ConvertFrom-Json).overrides.'@github/copilot'
+if ($copilotPin -ne $runnerProfile.pins.copilotCli) { throw "benchmarks\apps\package.json pins Copilot CLI $copilotPin; runner-profile.json pins $($runnerProfile.pins.copilotCli)." }
+Write-Host "Pins: .NET $($sdks -join ', '), Build Tools $buildTools, Copilot CLI $copilotPin (run.ps1 refuses a copilot.exe that reports another version)."
 
 # --- Developer Mode, as the repo's own UI test job sets it --------------------------------------------------------
 reg add 'HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock' /t REG_DWORD /v AllowDevelopmentWithoutDevLicense /d 1 /f | Out-Null

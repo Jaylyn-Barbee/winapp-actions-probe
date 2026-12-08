@@ -8,11 +8,11 @@ BeforeAll {
         $out = & $script:pwsh -NoProfile -File (Join-Path $script:dir $Name) @Arguments 2>&1 | Out-String
         [pscustomobject]@{ Exit = $LASTEXITCODE; Text = $out }
     }
-    function New-Trial([string]$Path, [string]$Setup, [int]$Trial, [string]$Box, [string]$Hash = 'h1', [string]$Outcome = 'valid', [bool]$Passed = $true) {
+    function New-Trial([string]$Path, [string]$Setup, [int]$Trial, [string]$Box, [string]$Hash = 'h1', [string]$Outcome = 'valid', [bool]$Passed = $true, [string]$Copilot = '1.0.96') {
         $t = [ordered]@{ schemaVersion = 2; planRow = $Trial; scenario = 'calc'; model = 'claude-sonnet-5.5'; setup = $Setup; trial = $Trial; outcome = $Outcome; passed = $Passed
-            usage = @{ nanoAiu = 90000000000; wallClockMs = 360000 }; fingerprint = @{ hash = $Hash }; machine = @{ box = $Box } }
+            usage = @{ nanoAiu = 90000000000; wallClockMs = 360000 }; fingerprint = @{ hash = $Hash; copilotCli = $Copilot; dotnetSdk = '10.0.404'; windowsSdkBuildTools = '10.0.28000.2957'; plugins = @{ winapp = 'c0ffee' } }; judge = @{ model = 'gpt-6.1-sol' }; machine = @{ box = $Box } }
         New-Item -ItemType Directory -Force (Split-Path $Path) | Out-Null
-        $t | ConvertTo-Json -Depth 4 | Set-Content $Path
+        $t | ConvertTo-Json -Depth 5 | Set-Content $Path
     }
 }
 
@@ -54,6 +54,34 @@ Describe 'summarize-pilot.ps1' {
         $r = Invoke-Script 'summarize-pilot.ps1' @('-From', (Join-Path $TestDrive 'two'))
         $r.Exit | Should -Be 1
         $r.Text | Should -Match '2 runner images'
+    }
+    It 'refuses a pilot whose versions differ from a box run''s pins' {
+        New-Trial "TestDrive:\pins\a\t1.json" 'barebones' 1 'actions-win25-20261129.326.1' -Copilot '1.0.118'
+        $r = Invoke-Script 'summarize-pilot.ps1' @('-From', (Join-Path $TestDrive 'pins'), '-PluginsCommit', 'c0ffee')
+        $r.Exit | Should -Be 1
+        $r.Text | Should -Match 'copilotCli is 1\.0\.118, not 1\.0\.96'
+    }
+}
+
+Describe 'export-trial.ps1' {
+    It 'removes the token from text files and the shard zip, and deletes binary files that hold it' {
+        $home_ = Join-Path $TestDrive 'bench'; $secret = 'github_pat_TEST' + ([guid]::NewGuid().ToString('n'))
+        New-Item -ItemType Directory -Force "$home_\out", "$home_\runs\r\attempts\row-1-1\app\bin", "$TestDrive\zipsrc" | Out-Null
+        Set-Content "$home_\runs\r\attempts\row-1-1\runner.log" "env COPILOT_GITHUB_TOKEN=$secret done"
+        [IO.File]::WriteAllBytes("$home_\runs\r\attempts\row-1-1\dump.bin", [byte[]](0, 1) + [Text.Encoding]::Unicode.GetBytes($secret))
+        Set-Content "$home_\runs\r\attempts\row-1-1\app\bin\App.dll" 'build output'
+        Set-Content "$TestDrive\zipsrc\trial.json" "{ ""error"": ""$secret"" }"
+        Compress-Archive "$TestDrive\zipsrc\*" "$home_\out\shard.zip"
+        $env:WINAPP_BENCH_SECRET = $secret
+        try { $r = Invoke-Script 'export-trial.ps1' @('-Out', (Join-Path $TestDrive 'export'), '-BenchHome', $home_) } finally { $env:WINAPP_BENCH_SECRET = $null }
+        $r.Exit | Should -Be 0
+        $out = Join-Path $TestDrive 'export'
+        Get-Content "$out\runs\r\attempts\row-1-1\runner.log" -Raw | Should -Match '<redacted>'
+        Get-Content "$out\runs\r\attempts\row-1-1\runner.log" -Raw | Should -Not -Match ([regex]::Escape($secret))
+        Test-Path "$out\runs\r\attempts\row-1-1\dump.bin" | Should -BeFalse
+        Test-Path "$out\runs\r\attempts\row-1-1\app\bin" | Should -BeFalse
+        Expand-Archive "$out\shard.zip" "$TestDrive\check" -Force
+        Get-Content "$TestDrive\check\trial.json" -Raw | Should -Not -Match ([regex]::Escape($secret))
     }
 }
 

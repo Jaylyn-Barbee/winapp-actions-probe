@@ -36,7 +36,8 @@ param(
 $ErrorActionPreference = 'Stop'
 Import-Module (Join-Path $PSScriptRoot '..\runner\lib\RunPlan.psm1') -Force
 $config = Get-Content -Raw $ConfigPath | ConvertFrom-Json
-$Credits = Get-Content -Raw $CreditsPath | ConvertFrom-Json -AsHashtable
+Import-Module (Join-Path $PSScriptRoot 'Credits.psm1') -Force
+$Credits = Get-CreditTable -Path $CreditsPath
 
 function Get-AgentMinutes($row) { [double]($config.expectedMinutes.($row.track).PSObject.Properties[$row.model]?.Value ?? 10) }
 
@@ -55,7 +56,7 @@ function Measure-Run([string]$Name, [object[]]$Rows) {
     [pscustomobject]@{
         Name = $Name; Trials = $Rows.Count
         AgentHours = [Math]::Round(($Rows | ForEach-Object { Get-AgentMinutes $_ } | Measure-Object -Sum).Sum / 60, 1)
-        Credits = [Math]::Round(($Rows | ForEach-Object { [double]$Credits[$_.track][$_.model] } | Measure-Object -Sum).Sum)
+        Credits = [Math]::Round(($Rows | ForEach-Object { Get-TrialCredits -Table $Credits -Track $_.track -Scenario $_.scenario -Model $_.model -Setup $_.setup } | Measure-Object -Sum).Sum)
         BoxWallHours = [Math]::Round((Get-Makespan $box $Boxes) / 60, 1)
         HostedWall = $walls
         HostedJobHours = [Math]::Round(($jobs | Measure-Object -Sum).Sum / 60, 1)

@@ -1,0 +1,132 @@
+name: Windows runner probe
+
+# Answers, on GitHub-hosted Windows runners, whether the winapp benchmark's machine needs are met:
+# Windows Sandbox and nested virtualization, an unlocked desktop that takes real input, MSIX install,
+# file-type activation, notifications, startup tasks, and how the runner image is identified.
+# No AI, no secrets, no tokens. Manual trigger only.
+on:
+  workflow_dispatch:
+    inputs:
+      restart_test:
+        description: Also test what happens to a job when Windows restarts mid-job
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: probe ${{ matrix.os }} copy ${{ matrix.copy }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025, windows-11-arm]
+        # Two copies of each image in one run: do they land on the same image version?
+        copy: [1, 2]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      PROBE_LABEL: ${{ matrix.os }}-${{ matrix.copy }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Image and machine
+        run: ./probe/01-image.ps1
+
+      - name: Virtualization, Hyper-V and Windows Sandbox
+        continue-on-error: true
+        timeout-minutes: 25
+        run: ./probe/02-virtualization.ps1
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Build and pack the probe app (signed MSIX)
+        id: build
+        continue-on-error: true
+        run: ./probe/03-build.ps1
+
+      - name: Desktop and UI automation
+        if: steps.build.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 10
+        run: ./probe/04-desktop-ui.ps1
+
+      - name: Outcome checks G4 to G7
+        if: steps.build.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 10
+        run: ./probe/05-outcomes.ps1
+
+      - name: WinUI app with winapp new, run and ui
+        continue-on-error: true
+        timeout-minutes: 25
+        run: ./probe/06-winui.ps1
+
+      - name: Summary
+        if: always()
+        run: ./probe/07-summary.ps1
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: probe-${{ matrix.os }}-${{ matrix.copy }}
+          path: out/
+
+  compare:
+    name: compare image fingerprints
+    needs: probe
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: results
+      - name: Same image version within each label?
+        shell: pwsh
+        run: |
+          $rows = foreach ($f in Get-ChildItem results -Recurse -Filter image.json) { Get-Content $f -Raw | ConvertFrom-Json }
+          $md = "### Image fingerprints in this run`n`n| Job | ImageOS | ImageVersion | Build | Edition |`n|---|---|---|---|---|`n"
+          $md += ($rows | Sort-Object label | ForEach-Object { "| $($_.label) | $($_.imageOS) | $($_.imageVersion) | $($_.build) | $($_.editionId) |" }) -join "`n"
+          $md += "`n`n"
+          foreach ($g in $rows | Group-Object imageOS) {
+            $n = @($g.Group.fingerprint | Sort-Object -Unique).Count
+            $md += "- $($g.Name): $(if ($n -eq 1) { 'every copy matched' } else { "$n different fingerprints; a release run would refuse this mix" })`n"
+          }
+          $md | Add-Content $env:GITHUB_STEP_SUMMARY
+          Write-Host $md
+
+  restart:
+    name: restart mid-job ${{ matrix.os }}
+    if: inputs.restart_test
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025, windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Record boot time, then restart Windows
+        run: |
+          $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime
+          "Boot time before restart: $boot" | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append
+          Restart-Computer -Force
+          Start-Sleep -Seconds 600
+      - name: After the restart (runs only if the job survives it)
+        if: always()
+        run: |
+          $boot = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime
+          "Boot time after restart: $boot. The job survived the restart." | Tee-Object -FilePath $env:GITHUB_STEP_SUMMARY -Append

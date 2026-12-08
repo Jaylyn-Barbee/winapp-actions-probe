@@ -98,6 +98,8 @@ if ($pkg) {
     if ($task) { $g7.startupTaskStart = Start-SignInEntry -Entry $task -Roots @($pkg.InstallLocation) }
     & $stopApp
     $exe = $build.unpackagedExe
+    $g7.runKeyExisted = Test-Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+    if (-not $g7.runKeyExisted) { New-Item 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Force | Out-Null }
     New-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name WinappProbeRun -Value "`"$exe`"" -Force | Out-Null
     $run = @(Get-SignInEntry) | Where-Object { $_.name -like '*WinappProbeRun' } | Select-Object -First 1
     $g7.runKey = $run

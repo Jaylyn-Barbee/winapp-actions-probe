@@ -18,6 +18,10 @@ param(
     [int]$Repeat = 3,
     # One replay per value: 0 is no limit; 4 pins each app to 4 cores.
     [int[]]$Cores = @(0),
+    # A zip of .nupkg files the apps need, added as an extra package source (for machines whose feed lacks new packages).
+    [string]$PackagesUrl,
+    # After building, zip every package the apps restored into this file, for -PackagesUrl elsewhere.
+    [string]$ExportPackagesTo,
     [string]$DotnetDir = 'C:\winapp-bench\dotnet',
     [string]$WinappDir
 )
@@ -51,6 +55,15 @@ Invoke-WebRequest $AppsUrl -OutFile $zip
 if (Test-Path $appRoot) { Remove-Item $appRoot -Recurse -Force }
 Expand-Archive $zip $appRoot -Force
 $dirs = @(Get-ChildItem $appRoot -Directory | Sort-Object Name | ForEach-Object FullName)
+if ($PackagesUrl) {
+    # The packages the apps restored elsewhere, as an extra source next to this machine's own (a nuget.config above the apps).
+    $pkgDir = Join-Path $Out 'packages'
+    Invoke-WebRequest $PackagesUrl -OutFile "$pkgDir.zip"
+    if (Test-Path $pkgDir) { Remove-Item $pkgDir -Recurse -Force }
+    Expand-Archive "$pkgDir.zip" $pkgDir -Force
+    "<?xml version=`"1.0`" encoding=`"utf-8`"?><configuration><packageSources><add key=`"replay-packages`" value=`"$pkgDir`" /></packageSources></configuration>" | Set-Content (Join-Path $appRoot 'nuget.config') -Encoding utf8
+    Write-Host "Added $(@(Get-ChildItem $pkgDir -Filter *.nupkg).Count) packages from $PackagesUrl as a package source."
+}
 Write-Host "Replaying $($dirs.Count) apps, $Repeat times each, cores: $($Cores -join ', ')"
 
 $jsonl = Join-Path $Out 'replay.jsonl'
@@ -61,6 +74,21 @@ foreach ($c in $Cores) {
     finally { Pop-Location }
 }
 
+if ($ExportPackagesTo) {
+    # Every package in the apps' restore results, copied from the global packages folder as .nupkg files.
+    $global = $env:NUGET_PACKAGES ? $env:NUGET_PACKAGES : (Join-Path $env:USERPROFILE '.nuget\packages')
+    $stage = Join-Path $Out 'export-packages'; New-Item -ItemType Directory -Force $stage | Out-Null
+    foreach ($assets in Get-ChildItem $appRoot -Recurse -Filter project.assets.json) {
+        $libs = (Get-Content -Raw $assets.FullName | ConvertFrom-Json).libraries.PSObject.Properties | Where-Object { $_.Value.type -eq 'package' }
+        foreach ($l in $libs) {
+            $id, $ver = $l.Name -split '/'
+            $nupkg = Join-Path $global "$($id.ToLowerInvariant())\$($ver.ToLowerInvariant())\$($id.ToLowerInvariant()).$($ver.ToLowerInvariant()).nupkg"
+            if (Test-Path $nupkg) { Copy-Item $nupkg $stage -Force } else { Write-Warning "Not in the global packages folder: $($l.Name)" }
+        }
+    }
+    Compress-Archive (Join-Path $stage '*') $ExportPackagesTo -Force
+    Write-Host "Exported $(@(Get-ChildItem $stage).Count) packages to $ExportPackagesTo ($([Math]::Round((Get-Item $ExportPackagesTo).Length / 1MB)) MB)."
+}
 $rows = @(Get-Content $jsonl | Where-Object { $_ -like '{*' } | ForEach-Object { $_ | ConvertFrom-Json })
 $md = [System.Text.StringBuilder]::new()
 [void]$md.AppendLine("| Machine and limit | App | Repeat | Q1 Tab traversal | Keyboard arithmetic | Q0 | L2 | Error |")

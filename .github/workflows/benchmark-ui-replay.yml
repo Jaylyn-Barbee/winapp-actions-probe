@@ -33,7 +33,7 @@ jobs:
       - name: Replay
         env:
           REPEAT: ${{ inputs.repeat }}
-        run: ./benchmarks/actions/replay-ui-checks.ps1 -Out replay -Label hosted-runner -Repeat ([int]$env:REPEAT)
+        run: ./benchmarks/actions/replay-ui-checks.ps1 -Out replay -Label hosted-runner -Repeat ([int]$env:REPEAT) -ExportPackagesTo replay/packages.zip
 
       - name: Upload
         if: always()
@@ -43,4 +43,5 @@ jobs:
           path: |
             replay/replay.jsonl
             replay/replay.md
+            replay/packages.zip
           if-no-files-found: warn

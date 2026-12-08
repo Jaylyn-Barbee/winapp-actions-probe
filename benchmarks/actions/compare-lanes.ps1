@@ -15,6 +15,21 @@
 param([Parameter(Mandatory)][hashtable[]]$Lane)
 $ErrorActionPreference = 'Stop'
 $work = Join-Path ([IO.Path]::GetTempPath()) "compare-lanes-$PID"
+$script:spent = @{}
+
+function Get-EventCredits([string]$Dir, [string]$Filter) {
+    # Credits from each model call's usage record (copilotUsage.totalNanoAiu). For the agent's build session this equals
+    # the trial file's usage.nanoAiu; for the judge's validation session it's the only record of what judging cost.
+    $files = @(Get-ChildItem $Dir -Recurse -Filter $Filter -File -ErrorAction SilentlyContinue)
+    if (-not $files) { return $null }
+    $sum = 0.0
+    foreach ($f in $files) { foreach ($line in [IO.File]::ReadLines($f.FullName)) {
+            if ($line -notlike '*"assistant.usage"*') { continue }
+            try { $e = $line | ConvertFrom-Json } catch { continue }
+            if ($e.type -eq 'assistant.usage') { $sum += [double]($e.data.copilotUsage.totalNanoAiu ?? 0) }
+        } }
+    [Math]::Round($sum / 1e9, 2)
+}
 
 function Read-Lane([string]$Path, [string]$Name) {
     $dir = Join-Path $work ($Name -replace '[^\w-]', '_')
@@ -29,7 +44,9 @@ function Read-Lane([string]$Path, [string]$Name) {
             $rel = [IO.Path]::GetRelativePath($f.DirectoryName, $_.DirectoryName)
             ($rel -split '[\\/]').Count -eq 2 -and $rel -notmatch '(^|[\\/])(app|\.attempts)([\\/]|$)' } | Select-Object -First 1
         $key = "$($t.scenario)|$($t.model)|$($t.setup)|$($t.trial)"
-        if (-not $byKey.ContainsKey($key) -or $byKey[$key].t.attempt -lt $t.attempt) { $byKey[$key] = @{ t = $t; r = ($res ? (Get-Content -Raw $res.FullName | ConvertFrom-Json) : $null) } }
+        $judgeCr = Get-EventCredits $f.DirectoryName 'validation-events.jsonl'; $agentCr = Get-EventCredits $f.DirectoryName 'build-events.jsonl'
+        $script:spent[$Name] = [double]($script:spent[$Name] ?? 0) + [double]($agentCr ?? 0) + [double]($judgeCr ?? 0)
+        if (-not $byKey.ContainsKey($key) -or $byKey[$key].t.attempt -lt $t.attempt) { $byKey[$key] = @{ t = $t; r = ($res ? (Get-Content -Raw $res.FullName | ConvertFrom-Json) : $null); judge = $judgeCr } }
     }
     foreach ($f in Get-ChildItem $roots -Recurse -Filter *.json -File | Where-Object { $_.Directory.Name -ne 'package' -and $_.Name -ne 'trial.v2.json' }) {
         try { $t = Get-Content -Raw $f.FullName | ConvertFrom-Json -NoEnumerate } catch { continue }
@@ -51,6 +68,7 @@ function Read-Lane([string]$Path, [string]$Name) {
             design = $t.PSObject.Properties['judge'] ? $t.judge.designScore : $null
             minutes = [Math]::Round($t.usage.wallClockMs / 60000, 2)
             credits = $null -ne $t.usage.nanoAiu ? [Math]::Round($t.usage.nanoAiu / 1e9, 2) : $null
+            judgeCredits = $e.judge
             checks = $t.checks; failedReqs = @($r ? @($r.metrics.requirements | Where-Object { $_.status -eq 'fail' }) : @())
             machine = $t.machine; fingerprint = $t.fingerprint; error = $t.PSObject.Properties['error'] ? $t.error : $null
         }
@@ -77,23 +95,23 @@ try {
     [void]$o.AppendLine()
     [void]$o.AppendLine('**Per cell** (means over valid trials; a harness error is counted but never scored)')
     [void]$o.AppendLine()
-    [void]$o.AppendLine('| Scenario | Model | Setup | Lane | Trials | Valid | Harness errors | Passed (working app) | Score | Requirements met | Quality checks passed | Design | Minutes per trial | Credits per trial |')
-    [void]$o.AppendLine('|---|---|---|---|---|---|---|---|---|---|---|---|---|---|')
+    [void]$o.AppendLine('| Scenario | Model | Setup | Lane | Trials | Valid | Harness errors | Passed (working app) | Score | Requirements met | Quality checks passed | Design | Minutes per trial | Agent credits per trial | Judge credits per trial |')
+    [void]$o.AppendLine('|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|')
     foreach ($cell in $all | Group-Object scenario, model, setup | Sort-Object Name) {
         foreach ($n in $names) {
             $g = @($cell.Group | Where-Object lane -eq $n); $v = @($g | Where-Object valid)
             $f = $cell.Group[0]
-            [void]$o.AppendLine("| $($f.scenario) | $($f.model) | $($f.setup) | $n | $($g.Count) | $($v.Count) | $(@($g | Where-Object outcome -eq 'harness-error').Count) | $(@($v | Where-Object passed).Count) of $($v.Count) | $(Avg ($v | ForEach-Object score)) | $(Pct (($v | Measure-Object reqMet -Sum).Sum) (($v | Measure-Object reqTotal -Sum).Sum)) | $(Pct (($v | Measure-Object qualMet -Sum).Sum) (($v | Measure-Object qualTotal -Sum).Sum)) | $(Avg ($v | ForEach-Object design)) | $(Avg ($v | ForEach-Object minutes)) | $(Avg ($v | ForEach-Object credits)) |")
+            [void]$o.AppendLine("| $($f.scenario) | $($f.model) | $($f.setup) | $n | $($g.Count) | $($v.Count) | $(@($g | Where-Object outcome -eq 'harness-error').Count) | $(@($v | Where-Object passed).Count) of $($v.Count) | $(Avg ($v | ForEach-Object score)) | $(Pct (($v | Measure-Object reqMet -Sum).Sum) (($v | Measure-Object reqTotal -Sum).Sum)) | $(Pct (($v | Measure-Object qualMet -Sum).Sum) (($v | Measure-Object qualTotal -Sum).Sum)) | $(Avg ($v | ForEach-Object design)) | $(Avg ($v | ForEach-Object minutes)) | $(Avg ($v | ForEach-Object credits)) | $(Avg ($v | ForEach-Object judgeCredits)) |")
         }
     }
     [void]$o.AppendLine()
     [void]$o.AppendLine('**All cells together**')
     [void]$o.AppendLine()
-    [void]$o.AppendLine('| Lane | Valid trials | Passed | Score | Requirements met | Quality checks passed | Minutes per trial | Credits per trial | Total credits |')
-    [void]$o.AppendLine('|---|---|---|---|---|---|---|---|---|')
+    [void]$o.AppendLine('| Lane | Valid trials | Passed | Score | Requirements met | Quality checks passed | Minutes per trial | Agent credits per trial | Judge credits per trial | Spent, every attempt, agent and judge |')
+    [void]$o.AppendLine('|---|---|---|---|---|---|---|---|---|---|')
     foreach ($n in $names) {
         $v = @($all | Where-Object { $_.lane -eq $n -and $_.valid })
-        [void]$o.AppendLine("| $n | $($v.Count) | $(@($v | Where-Object passed).Count) | $(Avg ($v | ForEach-Object score)) | $(Pct (($v | Measure-Object reqMet -Sum).Sum) (($v | Measure-Object reqTotal -Sum).Sum)) | $(Pct (($v | Measure-Object qualMet -Sum).Sum) (($v | Measure-Object qualTotal -Sum).Sum)) | $(Avg ($v | ForEach-Object minutes)) | $(Avg ($v | ForEach-Object credits)) | $([Math]::Round((@($all | Where-Object lane -eq $n | ForEach-Object credits | Where-Object { $null -ne $_ }) | Measure-Object -Sum).Sum, 1)) |")
+        [void]$o.AppendLine("| $n | $($v.Count) | $(@($v | Where-Object passed).Count) | $(Avg ($v | ForEach-Object score)) | $(Pct (($v | Measure-Object reqMet -Sum).Sum) (($v | Measure-Object reqTotal -Sum).Sum)) | $(Pct (($v | Measure-Object qualMet -Sum).Sum) (($v | Measure-Object qualTotal -Sum).Sum)) | $(Avg ($v | ForEach-Object minutes)) | $(Avg ($v | ForEach-Object credits)) | $(Avg ($v | ForEach-Object judgeCredits)) | $([Math]::Round([double]($script:spent[$n] ?? 0), 1)) |")
     }
     [void]$o.AppendLine()
     [void]$o.AppendLine('**Per check** (valid trials that passed it, of valid trials that recorded it)')

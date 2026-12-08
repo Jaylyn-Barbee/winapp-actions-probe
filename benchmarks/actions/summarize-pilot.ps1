@@ -16,9 +16,10 @@ $work = Join-Path ([IO.Path]::GetTempPath()) "pilot-summary-$PID"
 New-Item -ItemType Directory -Force $work | Out-Null
 foreach ($z in Get-ChildItem $From -Recurse -Filter *.zip) { Expand-Archive $z.FullName (Join-Path $work $z.BaseName) -Force }
 $trials = @(Get-ChildItem $From, $work -Recurse -Filter *.json -File | ForEach-Object {
-        try { $t = Get-Content -Raw $_.FullName | ConvertFrom-Json } catch { return }
+        try { $t = Get-Content -Raw $_.FullName | ConvertFrom-Json -NoEnumerate } catch { return }
+        if ($null -eq $t -or $t -is [array]) { return }
         if ($t.PSObject.Properties['schemaVersion'] -and $t.schemaVersion -eq 2 -and $t.PSObject.Properties['planRow']) { $t }
-    } | Sort-Object { "$($_.scenario)|$($_.model)|$($_.setup)|$($_.trial)" } -Unique)
+    } | Group-Object { "$($_.scenario)|$($_.model)|$($_.setup)|$($_.trial)" } | ForEach-Object { $_.Group | Sort-Object attempt -Descending | Select-Object -First 1 } | Sort-Object scenario, model, setup, trial)
 if (-not $trials) { Write-Host 'No trial files found.'; exit 1 }
 
 $md = [System.Text.StringBuilder]::new()

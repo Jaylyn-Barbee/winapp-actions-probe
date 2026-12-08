@@ -53,7 +53,14 @@ function Read-Lane([string]$Path, [string]$Name) {
         if ($null -eq $t -or $t -is [array]) { continue }
         if (-not ($t.PSObject.Properties['schemaVersion'] -and $t.schemaVersion -eq 2 -and $t.PSObject.Properties['planRow'])) { continue }
         $key = "$($t.scenario)|$($t.model)|$($t.setup)|$($t.trial)"
-        if (-not $byKey.ContainsKey($key)) { $byKey[$key] = @{ t = $t; r = $null } }
+        if ($byKey.ContainsKey($key)) { continue }
+        # A trial file from a shard zip: its scores and judge log are in the run folder's attempt folder, when that was exported too.
+        $ad = Get-ChildItem $roots -Recurse -Directory -Filter "row-$($t.planRow)-$($t.attempt)" -ErrorAction SilentlyContinue | Select-Object -First 1
+        $res = $ad ? (Get-ChildItem $ad.FullName -Recurse -Filter results.json -File | Where-Object { $_.FullName -notmatch '[\\/](app|\.attempts)[\\/]' } | Select-Object -First 1) : $null
+        $judgeCr = $ad ? (Get-EventCredits $ad.FullName 'validation-events.jsonl') : $null
+        $agentCr = $ad ? (Get-EventCredits $ad.FullName 'build-events.jsonl') : $null
+        $script:spent[$Name] = [double]($script:spent[$Name] ?? 0) + [double]($agentCr ?? ($null -ne $t.usage.nanoAiu ? $t.usage.nanoAiu / 1e9 : 0)) + [double]($judgeCr ?? 0)
+        $byKey[$key] = @{ t = $t; r = ($res ? (Get-Content -Raw $res.FullName | ConvertFrom-Json) : $null); judge = $judgeCr }
     }
     foreach ($e in $byKey.Values) {
         $t = $e.t; $r = $e.r
@@ -112,6 +119,18 @@ try {
     foreach ($n in $names) {
         $v = @($all | Where-Object { $_.lane -eq $n -and $_.valid })
         [void]$o.AppendLine("| $n | $($v.Count) | $(@($v | Where-Object passed).Count) | $(Avg ($v | ForEach-Object score)) | $(Pct (($v | Measure-Object reqMet -Sum).Sum) (($v | Measure-Object reqTotal -Sum).Sum)) | $(Pct (($v | Measure-Object qualMet -Sum).Sum) (($v | Measure-Object qualTotal -Sum).Sum)) | $(Avg ($v | ForEach-Object minutes)) | $(Avg ($v | ForEach-Object credits)) | $(Avg ($v | ForEach-Object judgeCredits)) | $([Math]::Round([double]($script:spent[$n] ?? 0), 1)) |")
+    }
+    [void]$o.AppendLine()
+    [void]$o.AppendLine('**Time** (run.ps1''s own shard timing: from its start to its zip, excluding runner setup and any wait before it started)')
+    [void]$o.AppendLine()
+    [void]$o.AppendLine('| Lane | Shards | Started (UTC, first shard) | Longest shard (min) | All shards added up (min) | Paused (min) |')
+    [void]$o.AppendLine('|---|---|---|---|---|---|')
+    foreach ($l in $Lane) {
+        $dir = Join-Path $work ($l.name -replace '[^\w-]', '_')
+        $ms = @(Get-ChildItem $l.path, $dir -Recurse -Filter shard-manifest.json -File -ErrorAction SilentlyContinue | Where-Object { $_.Directory.Name -ne 'package' } |
+                ForEach-Object { Get-Content -Raw $_.FullName | ConvertFrom-Json } | Where-Object { $_.PSObject.Properties['timing'] } | Sort-Object { "$($_.runId)|$($_.shard)" } -Unique)
+        $w = @($ms | ForEach-Object { $_.timing.wallMinutes })
+        [void]$o.AppendLine("| $($l.name) | $($ms.Count) | $(@($ms | ForEach-Object { $_.timing.firstStartedAt } | Sort-Object)[0]) | $(($w | Measure-Object -Maximum).Maximum) | $([Math]::Round(($w | Measure-Object -Sum).Sum, 1)) | $([Math]::Round((@($ms | ForEach-Object { $_.timing.pausedMinutes }) | Measure-Object -Sum).Sum, 1)) |")
     }
     [void]$o.AppendLine()
     [void]$o.AppendLine('**Per check** (valid trials that passed it, of valid trials that recorded it)')

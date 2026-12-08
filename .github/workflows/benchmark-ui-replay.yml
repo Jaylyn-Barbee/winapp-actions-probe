@@ -1,0 +1,46 @@
+name: Replay UI checks (no AI)
+
+# Replays the apps benchmark's Tab-traversal (Q1) and keyboard checks on apps an earlier pilot already built.
+# No agent, no token, no credits. Manual start only.
+on:
+  workflow_dispatch:
+    inputs:
+      repeat:
+        description: Times to replay each app
+        type: number
+        default: 3
+
+permissions:
+  contents: read
+
+jobs:
+  replay:
+    if: (github.repository == 'microsoft/winappCli' || github.repository == 'Jaylyn-Barbee/winapp-actions-probe') && !github.event.repository.fork
+    runs-on: windows-2025
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prepare this runner (benchmark .NET, runtimes, Build Tools)
+        run: ./benchmarks/actions/prepare-runner.ps1
+
+      - name: Replay
+        env:
+          REPEAT: ${{ inputs.repeat }}
+        run: ./benchmarks/actions/replay-ui-checks.ps1 -Out replay -Label hosted-runner -Repeat ([int]$env:REPEAT)
+
+      - name: Upload
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: replay-hosted-runner
+          path: |
+            replay/replay.jsonl
+            replay/replay.md
+          if-no-files-found: warn

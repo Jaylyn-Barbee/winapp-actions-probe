@@ -15,3 +15,7 @@ It runs on `windows-2022`, `windows-2025` and `windows-11-arm` (two copies each)
 Run it from the Actions tab (**Windows runner probe**, **Run workflow**). Each job writes a table to its summary and uploads its raw results.
 
 `probe/OutcomeProbes.psm1` is copied unchanged from the winapp benchmark's apps harness (MIT license), so the notification, file-type and sign-in checks are the benchmark's own.
+
+## Benchmark pilot
+
+The `pilot` branch holds the winapp benchmark harness (from microsoft/winappCli) and `.github/workflows/benchmark-pilot.yml`, which runs one benchmark trial per job on `windows-2025`. The copy of that workflow on `main` only lets it be started; start it with `gh workflow run benchmark-pilot.yml --ref pilot`. Real runs use AI credits and wait for approval in the `benchmark` environment.

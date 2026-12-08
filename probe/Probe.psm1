@@ -4,6 +4,13 @@
 $script:OutDir = Join-Path $PSScriptRoot '..\out'
 New-Item -ItemType Directory -Force $script:OutDir | Out-Null
 
+# PowerShell 7 can't load the Appx module natively on some Windows Server builds; the Windows PowerShell
+# compatibility session then provides Get-AppxPackage and Add-AppxPackage. Recorded, because the benchmark harness
+# runs in PowerShell 7 and calls these commands.
+$script:AppxMode = try { Import-Module Appx -Global -ErrorAction Stop -WarningAction SilentlyContinue; [void](Get-AppxPackage -Name 'none.probe' -ErrorAction Stop); 'native' }
+catch { try { Import-Module Appx -UseWindowsPowerShell -Global -ErrorAction Stop -WarningAction SilentlyContinue; "compatibility session (native failed: $($_.Exception.Message))" } catch { "unavailable: $($_.Exception.Message)" } }
+function Get-AppxMode { $script:AppxMode }
+
 function Save-Result([string]$Name, $Value) {
     $Value | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $script:OutDir "$Name.json") -Encoding utf8
 }
@@ -115,7 +122,8 @@ function Get-Winapp {
 function Invoke-Winapp([string[]]$WinappArgs, [int]$TimeoutSeconds = 120) {
     $exe = Get-Winapp
     $o = Join-Path $env:RUNNER_TEMP "wa-$([guid]::NewGuid()).out"; $e = "$o.err"
-    $p = Start-Process -FilePath $exe -ArgumentList $WinappArgs -NoNewWindow -PassThru -RedirectStandardOutput $o -RedirectStandardError $e
+    $quoted = ($WinappArgs | ForEach-Object { if ($_ -and $_ -notmatch '[\s"]') { $_ } else { '"' + ($_ -replace '"', '\"') + '"' } }) -join ' '
+    $p = Start-Process -FilePath $exe -ArgumentList $quoted -NoNewWindow -PassThru -RedirectStandardOutput $o -RedirectStandardError $e
     if (-not $p.WaitForExit($TimeoutSeconds * 1000)) { try { $p.Kill($true) } catch { }; return [ordered]@{ exit = 'timeout'; args = ($WinappArgs -join ' ') } }
     [ordered]@{ exit = $p.ExitCode; args = ($WinappArgs -join ' '); stdout = ((Get-Content $o -Raw) ?? '').Trim(); stderr = ((Get-Content $e -Raw) ?? '').Trim() }
 }

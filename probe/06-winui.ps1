@@ -13,7 +13,7 @@ if ($r.new.exit -eq 0) {
     $r.run = Invoke-Winapp @('run', $dir, '--detach', '--json', '--devtools', 'off') 1200
     if ($r.run.exit -ne 0 -and "$($r.run.stderr)$($r.run.stdout)" -match 'devtools') { $r.run = Invoke-Winapp @('run', $dir, '--detach', '--json') 1200 }
     $r.runSeconds = [int]$sw.Elapsed.TotalSeconds
-    $m = [regex]::Match("$($r.run.stdout)", '"(?:pid|processId)"\s*:\s*(\d+)')
+    $m = [regex]::Match("$($r.run.stdout)", '"(?:pid|processId)"\s*:\s*(\d+)', 'IgnoreCase')
     if ($m.Success) {
         $appPid = [int]$m.Groups[1].Value
         $r.pid = $appPid

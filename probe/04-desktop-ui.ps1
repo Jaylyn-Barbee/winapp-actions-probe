@@ -15,6 +15,7 @@ $r.session = [ordered]@{
 }
 $r.inputDesktop = [Probe.Win32]::InputDesktopName()
 $r.foregroundPidAtStart = [Probe.Win32]::ForegroundPid()
+$r.foregroundProcessAtStart = (Get-Process -Id $r.foregroundPidAtStart -ErrorAction SilentlyContinue).ProcessName
 $r.idleMsAtStart = [Probe.Win32]::IdleMs()
 $r.screen = "$([Probe.Win32]::GetSystemMetrics(0))x$([Probe.Win32]::GetSystemMetrics(1))"
 $desk = Get-ItemProperty 'HKCU:\Control Panel\Desktop' -ErrorAction SilentlyContinue
@@ -37,6 +38,7 @@ if ($win) {
     $wa = [ordered]@{}
     $wa.screenshot = Invoke-Winapp @('ui', 'screenshot', '-a', "$($app.Id)", '-o', (Join-Path $shots "$env:PROBE_LABEL-winapp-screenshot.png"))
     $wa.focus = Invoke-Winapp @('ui', 'focus', 'Probe text', '-a', "$($app.Id)")
+    $wa.foregroundIsAppAfterWinappFocus = ([Probe.Win32]::ForegroundPid() -eq $app.Id)
     $wa.getFocused = Invoke-Winapp @('ui', 'get-focused', '-a', "$($app.Id)")
     $wa.sendKeys = Invoke-Winapp @('ui', 'send-keys', 'winapp typed', '--target', 'Probe text', '-a', "$($app.Id)", '--verbatim', '--via', 'send-input')
     $after = Invoke-Uia 'read' $app.Id

@@ -17,14 +17,14 @@ $g4.installed = [bool]$pkg
 if ($pkg) {
     $aumid = "$($pkg.PackageFamilyName)!App"
     $g4.aumid = $aumid
-    $g4.startEntry = @(Get-StartApps | Where-Object AppID -eq $aumid | ForEach-Object Name)
+    $g4.startEntry = @(try { Get-StartApps -ErrorAction Stop | Where-Object AppID -eq $aumid | ForEach-Object Name } catch { "Get-StartApps failed: $($_.Exception.Message)" })
     $g4.launch = Invoke-Check 'launch' {
         $appPid = [int][Probe.Launcher]::Activate($aumid, '')
         $w = Get-WindowOf $appPid
         Start-Sleep -Seconds 5
         [ordered]@{ pid = $appPid; window = $w; aliveAfter5s = [bool](Get-Process -Id $appPid -ErrorAction SilentlyContinue) }
     }
-    $g4.pass = [bool]($g4.startEntry.Count -and $g4.launch.ok -and $g4.launch.value.window -and $g4.launch.value.aliveAfter5s)
+    $g4.pass = [bool](($g4.startEntry -contains 'Winapp Probe') -and $g4.launch.ok -and $g4.launch.value.window -and $g4.launch.value.aliveAfter5s)
     & $stopApp
 }
 $r.G4 = $g4
@@ -38,10 +38,17 @@ if ($pkg) {
     Initialize-Activation
     $g5.openWithHandlers = @([WinappBench.Activation]::Handlers('.wprobe'))
     $g5.activateForFile = Invoke-Check 'open' {
-        $p = [int][WinappBench.Activation]::OpenFile($aumid, $file)
+        # As in the harness (installer-guest.ps1): file activation first; packaged desktop apps refuse it, so then
+        # open the file the way "Open with" in File Explorer does.
+        $before = @(Get-Process ProbeApp -ErrorAction SilentlyContinue | ForEach-Object Id)
+        $via = 'file activation'; $p = $null; $activationError = $null
+        try { $p = [int][WinappBench.Activation]::OpenFile($aumid, $file) }
+        catch { $activationError = $_.Exception.Message.Trim(); $via = 'open with: ' + [WinappBench.Activation]::OpenWith($file, 'Winapp Probe') }
+        for ($i = 0; $i -lt 40 -and -not $p; $i++) { Start-Sleep -Milliseconds 500; $p = (Get-Process ProbeApp -ErrorAction SilentlyContinue | Where-Object { $before -notcontains $_.Id } | Select-Object -First 1).Id }
+        if (-not $p) { throw "no app process after '$via'" }
         [void](Get-WindowOf $p)
         $read = Invoke-Uia 'read' $p
-        [ordered]@{ pid = $p; windowText = $read.value; showsFileText = ($read.value -eq $text) }
+        [ordered]@{ pid = $p; via = $via; activationError = $activationError; windowText = $read.value; showsFileText = ($read.value -eq $text) }
     }
     & $stopApp
     $g5.shellOpen = Invoke-Check 'shell' {
@@ -74,7 +81,7 @@ if ($pkg) {
     $ps51 = @"
 [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
 `$x = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02)
-`$t = `$x.GetElementsByTagName('text'); [void]`$t[0].AppendChild(`$x.CreateTextNode('Winapp probe')); [void]`$t[1].AppendChild(`$x.CreateTextNode('$needle2'))
+`$t = `$x.GetElementsByTagName('text'); [void]`$t.Item(0).AppendChild(`$x.CreateTextNode('Winapp probe')); [void]`$t.Item(1).AppendChild(`$x.CreateTextNode('$needle2'))
 [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe').Show([Windows.UI.Notifications.ToastNotification]::new(`$x))
 "@
     $g6.unpackagedSend = (& powershell.exe -NoProfile -Command $ps51 2>&1 | Out-String).Trim()

@@ -1,0 +1,56 @@
+#Requires -Version 7.4
+<#
+.SYNOPSIS
+    Turns the pilot workflow's inputs into a GitHub Actions matrix with one entry per trial, and refuses a run whose
+    estimated credits exceed the cap a person approved.
+.DESCRIPTION
+    Each entry runs one trial on its own fresh runner: run.ps1 -Dev with one scenario, model and setup, and
+    -Shard <trial>/<trials>, which gives every trial number its own shard (one block per trial in New-RunPlan).
+    Prints the matrix and writes matrix=, label= and credits= to GITHUB_OUTPUT.
+.EXAMPLE
+    pwsh benchmarks\actions\plan-matrix.ps1 -Track app-builds -Scenario calc -Model claude-sonnet-5.5 -Trials 3 -MaxCredits 900 -RunKey 12345
+#>
+param(
+    [Parameter(Mandatory)][ValidateSet('app-builds', 'skill-scenarios')][string]$Track,
+    [Parameter(Mandatory)][string[]]$Scenario,
+    [Parameter(Mandatory)][string[]]$Model,
+    [string[]]$Setup = @('barebones', 'cli-only', 'cli-plus-skills'),
+    [ValidateRange(1, 10)][int]$Trials = 3,
+    # The credit cap the person starting the run approved. The run refuses to start when the estimate is higher.
+    [Parameter(Mandatory)][double]$MaxCredits,
+    # Makes run labels unique per workflow run (the run id).
+    [Parameter(Mandatory)][string]$RunKey
+)
+$ErrorActionPreference = 'Stop'
+# `pwsh -File` passes "a,b" as one string; accept both forms.
+foreach ($n in 'Scenario', 'Model', 'Setup') { Set-Variable $n @((Get-Variable $n -ValueOnly) | ForEach-Object { $_ -split ',' } | ForEach-Object Trim | Where-Object { $_ }) }
+$repo = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
+$config = Get-Content -Raw (Join-Path $repo 'benchmarks\runner\run-config.json') | ConvertFrom-Json
+$credits = Get-Content -Raw (Join-Path $PSScriptRoot 'credits-per-trial.json') | ConvertFrom-Json -AsHashtable
+
+if ($Track -eq 'skill-scenarios' -and -not (Get-Command (Join-Path $repo 'benchmarks\tasks\run.ps1')).Parameters.ContainsKey('Isolation')) {
+    throw 'Skill scenarios run each trial in Windows Sandbox, which GitHub-hosted runners do not have. They need tasks\run.ps1 -Isolation Runner (not built yet; see the evaluation report).'
+}
+$known = @($config.tracks.$Track.scenarios) + @($config.tracks.$Track.PSObject.Properties['candidates']?.Value)
+foreach ($s in $Scenario) { if ($s -notin $known) { throw "Scenario '$s' is not in run-config.json for $Track." } }
+foreach ($m in $Model) { if ($m -notin $config.models) { throw "Model '$m' is not in run-config.json." } }
+foreach ($s in $Setup) { if ($s -notin $config.setups) { throw "Setup '$s' is not in run-config.json." } }
+$heldOut = $config.tracks.$Track.PSObject.Properties['heldOut']?.Value
+
+$entries = foreach ($s in $Scenario) { foreach ($m in $Model) { foreach ($st in $Setup) {
+            # Dev runs never run skills on a held-out app, so nobody can tune the skills to it.
+            if ($heldOut -and $s -in @($heldOut.scenarios) -and $st -in @($heldOut.devRunsSkipSetups)) { continue }
+            foreach ($t in 1..$Trials) {
+                $cell = ("$s-$m-$st" -replace '[^a-z0-9-]', '-').ToLowerInvariant()
+                [ordered]@{ scenario = $s; model = $m; setup = $st; trial = $t; label = "pilot-$RunKey-$cell"; name = "$s $m $st #$t" }
+            } } } }
+$entries = @($entries)
+if (-not $entries.Count) { throw 'The inputs select no trials.' }
+if ($entries.Count -gt 256) { throw "$($entries.Count) trials; a GitHub Actions matrix holds at most 256 jobs. Split the run." }
+$estimate = [Math]::Round(($entries | ForEach-Object { [double]$credits[$Track][$_.model] } | Measure-Object -Sum).Sum)
+Write-Host "$($entries.Count) trials, about $estimate credits (cap $MaxCredits)."
+if ($estimate -gt $MaxCredits) { throw "The estimate ($estimate credits) is over the approved cap ($MaxCredits). Raise the cap only with approval, or pick fewer trials." }
+
+$matrix = @{ include = $entries } | ConvertTo-Json -Depth 4 -Compress
+if ($env:GITHUB_OUTPUT) { "matrix=$matrix", "credits=$estimate" | Add-Content $env:GITHUB_OUTPUT }
+$matrix

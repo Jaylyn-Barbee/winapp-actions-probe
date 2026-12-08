@@ -4,7 +4,7 @@
  * (Q0, Q1 Tab traversal, L2) and a fixed keyboard arithmetic check. Prints one JSON line per app and repeat.
  *
  *   cd benchmarks/apps
- *   node --import tsx ../actions/replay-ui-checks.ts <appDir> [<appDir>...] [--repeat 2] [--label hosted]
+ *   node --import tsx ../actions/replay-ui-checks.mts <appDir> [<appDir>...] [--repeat 2] [--label hosted]
  *
  * Each <appDir> is a trial's app folder (the agent's project, with no bin or obj).
  */

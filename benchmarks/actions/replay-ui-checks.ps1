@@ -56,7 +56,7 @@ $jsonl = Join-Path $Out 'replay.jsonl'
 Remove-Item $jsonl -ErrorAction SilentlyContinue
 foreach ($c in $Cores) {
     Push-Location $apps
-    try { & node --import tsx ../actions/replay-ui-checks.ts @dirs --repeat $Repeat --label "$Label$(if ($c) { "-$($c)cores" })" --cores $c | Tee-Object -FilePath $jsonl -Append }
+    try { & node --import tsx ../actions/replay-ui-checks.mts @dirs --repeat $Repeat --label "$Label$(if ($c) { "-$($c)cores" })" --cores $c | Tee-Object -FilePath $jsonl -Append }
     finally { Pop-Location }
 }
 

@@ -25,6 +25,7 @@ $ErrorActionPreference = 'Stop'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $apps = Join-Path $repo 'benchmarks\apps'
 New-Item -ItemType Directory -Force $Out | Out-Null
+$Out = (Resolve-Path $Out).Path
 
 if (-not $WinappDir) {
     $WinappDir = Join-Path $env:TEMP 'replay-winapp'

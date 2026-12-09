@@ -63,7 +63,7 @@ concurrency:
 
 jobs:
   plan:
-    if: github.repository == 'microsoft/winappCli' && !github.event.repository.fork
+    if: github.repository == 'Jaylyn-Barbee/winapp-actions-probe' && !github.event.repository.fork
     runs-on: windows-2025
     timeout-minutes: 20
     outputs:

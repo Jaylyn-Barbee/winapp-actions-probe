@@ -102,7 +102,9 @@ function Invoke-TasksTrial {
         [Parameter(Mandatory)]$Row, [Parameter(Mandatory)][string]$AttemptDir, [Parameter(Mandatory)][string]$RepoRoot,
         [Parameter(Mandatory)][string]$CopilotVersion, [int]$TimeoutMinutes = 90,
         # The CLI and plugins under test (a release run tests the published release, not this checkout).
-        [string]$WinappDir, [hashtable]$PluginDirs
+        [string]$WinappDir, [hashtable]$PluginDirs,
+        # Runner on a throwaway GitHub-hosted runner (no Windows Sandbox there); see tasks\run.ps1 -Isolation.
+        [ValidateSet('Sandbox', 'Runner')][string]$Isolation = 'Sandbox'
     )
     $pwsh = (Get-Process -Id $PID).Path
     $script = Join-Path $RepoRoot 'benchmarks\tasks\run.ps1'

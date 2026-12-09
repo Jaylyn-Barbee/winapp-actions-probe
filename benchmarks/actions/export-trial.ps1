@@ -12,50 +12,73 @@ param(
     [string]$BenchHome = 'C:\winapp-bench'
 )
 $ErrorActionPreference = 'Stop'
-New-Item -ItemType Directory -Force $Out | Out-Null
-Get-ChildItem (Join-Path $BenchHome 'out') -Filter *.zip -ErrorAction SilentlyContinue | Copy-Item -Destination $Out
-$runs = Join-Path $BenchHome 'runs'
-if (Test-Path $runs) {
-    # Build output and packages are large and carry nothing the comparison needs.
-    $skipDirs = @('bin', 'obj', '.vs', 'node_modules', 'packages', 'AppPackages', 'AppX')
-    robocopy $runs (Join-Path $Out 'runs') /E /XD @skipDirs /XF *.dll *.exe *.pdb *.msix *.msixbundle *.appx *.nupkg *.winmd /NFL /NDL /NJH /NJS /NP | Out-Null
-    if ($LASTEXITCODE -ge 8) { throw "Copying the run folder failed (robocopy exit $LASTEXITCODE)." }
-    # robocopy exits 1 to 7 on success; don't let that become this script's exit code.
-    $global:LASTEXITCODE = 0
-}
-
-$secret = $env:WINAPP_BENCH_SECRET
-if (-not $secret) { Write-Host 'No token in this job; nothing to remove.'; exit 0 }
-$forms = @([Text.Encoding]::UTF8.GetBytes($secret), [Text.Encoding]::Unicode.GetBytes($secret))
-function Test-Contains([byte[]]$Data) {
-    # Latin-1 maps every byte to one character, so a byte search becomes a string search.
-    $text = [Text.Encoding]::Latin1.GetString($Data)
-    foreach ($f in $forms) { if ($text.Contains([Text.Encoding]::Latin1.GetString($f), [StringComparison]::Ordinal)) { return $true } }
-    return $false
-}
-$redacted = 0; $removed = 0
-foreach ($file in Get-ChildItem $Out -Recurse -File) {
-    $bytes = [IO.File]::ReadAllBytes($file.FullName)
-    if (-not (Test-Contains $bytes)) { continue }
-    if ($file.Extension -in '.zip') {
-        # A zip compresses its content, so the token can't be found in it this way: check it after extracting.
-        continue
+# Any failure deletes the export folder, so the upload step (which runs even after a failure) never uploads a file that
+# might still hold the token.
+try {
+    New-Item -ItemType Directory -Force $Out | Out-Null
+    Get-ChildItem (Join-Path $BenchHome 'out') -Filter *.zip -ErrorAction SilentlyContinue | Copy-Item -Destination $Out
+    $runs = Join-Path $BenchHome 'runs'
+    if (Test-Path $runs) {
+        # Build output and packages are large and carry nothing the comparison needs.
+        $skipDirs = @('bin', 'obj', '.vs', 'node_modules', 'packages', 'AppPackages', 'AppX')
+        robocopy $runs (Join-Path $Out 'runs') /E /XD @skipDirs /XF *.dll *.exe *.pdb *.msix *.msixbundle *.appx *.nupkg *.winmd /NFL /NDL /NJH /NJS /NP | Out-Null
+        if ($LASTEXITCODE -ge 8) { throw "Copying the run folder failed (robocopy exit $LASTEXITCODE)." }
+        # robocopy exits 1 to 7 on success; don't let that become this script's exit code.
+        $global:LASTEXITCODE = 0
     }
-    if ($bytes -notcontains 0) {
-        [IO.File]::WriteAllText($file.FullName, ([Text.Encoding]::UTF8.GetString($bytes)).Replace($secret, '<redacted>'))
-        $redacted++
-    } else { Remove-Item $file.FullName -Force; $removed++ }
+
+    $secret = $env:WINAPP_BENCH_SECRET
+    if (-not $secret) { Write-Host 'No token in this job; nothing to remove.'; exit 0 }
+    # The token as written, and base64-encoded (as in an HTTP Basic auth header or a serialized credential).
+    $strings = @($secret, [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($secret)))
+    $forms = [System.Collections.Generic.List[byte[]]]::new()
+    foreach ($s in $strings) { $forms.Add([Text.Encoding]::UTF8.GetBytes($s)); $forms.Add([Text.Encoding]::Unicode.GetBytes($s)) }
+    function Test-Contains([byte[]]$Data) {
+        # Latin-1 maps every byte to one character, so a byte search becomes a string search.
+        $text = [Text.Encoding]::Latin1.GetString($Data)
+        foreach ($f in $forms) { if ($text.Contains([Text.Encoding]::Latin1.GetString($f), [StringComparison]::Ordinal)) { return $true } }
+        return $false
+    }
+    $script:redacted = 0; $script:removed = 0
+    function Clear-Folder([string]$Dir) {
+        foreach ($file in Get-ChildItem $Dir -Recurse -File) {
+            if ($file.Extension -eq '.zip') {
+                # A zip compresses its content, so the token can't be found in it by a byte search: check it extracted,
+                # and rebuild it if anything inside held the token.
+                $tmp = Join-Path ([IO.Path]::GetTempPath()) "export-$PID-$([guid]::NewGuid().ToString('n'))"
+                Expand-Archive $file.FullName $tmp -Force
+                $before = $script:redacted + $script:removed
+                Clear-Folder $tmp
+                if ($script:redacted + $script:removed -ne $before) { Remove-Item $file.FullName; Compress-Archive -Path (Join-Path $tmp '*') -DestinationPath $file.FullName }
+                Remove-Item $tmp -Recurse -Force
+                continue
+            }
+            $bytes = [IO.File]::ReadAllBytes($file.FullName)
+            if (-not (Test-Contains $bytes)) { continue }
+            if ($bytes -notcontains 0) {
+                $text = [Text.Encoding]::UTF8.GetString($bytes)
+                foreach ($s in $strings) { $text = $text.Replace($s, '<redacted>') }
+                [IO.File]::WriteAllText($file.FullName, $text)
+                $script:redacted++
+            } else { Remove-Item $file.FullName -Force; $script:removed++ }
+        }
+    }
+    Clear-Folder $Out
+    # Check again, zips included, before anything is uploaded.
+    $check = Join-Path ([IO.Path]::GetTempPath()) "export-check-$PID"
+    $left = @(Get-ChildItem $Out -Recurse -File | Where-Object {
+            if ($_.Extension -ne '.zip') { return (Test-Contains ([IO.File]::ReadAllBytes($_.FullName))) }
+            Expand-Archive $_.FullName $check -Force
+            $hit = @(Get-ChildItem $check -Recurse -File | Where-Object { Test-Contains ([IO.File]::ReadAllBytes($_.FullName)) }).Count -gt 0
+            Remove-Item $check -Recurse -Force
+            $hit
+        })
+    if ($left) { throw "The token is still in $($left.Count) file(s); not uploading." }
+    Write-Host "Removed the token from $($script:redacted) file(s) and deleted $($script:removed) binary file(s) that contained it."
+    exit 0
 }
-# The shard zip: check its files, and rebuild it without the token if any has it.
-foreach ($zip in Get-ChildItem $Out -Filter *.zip -File) {
-    $tmp = Join-Path ([IO.Path]::GetTempPath()) "export-$PID-$($zip.BaseName)"
-    Expand-Archive $zip.FullName $tmp -Force
-    $hit = @(Get-ChildItem $tmp -Recurse -File | Where-Object { Test-Contains ([IO.File]::ReadAllBytes($_.FullName)) })
-    foreach ($h in $hit) { [IO.File]::WriteAllText($h.FullName, ([IO.File]::ReadAllText($h.FullName)).Replace($secret, '<redacted>')); $redacted++ }
-    if ($hit) { Remove-Item $zip.FullName; Compress-Archive -Path (Join-Path $tmp '*') -DestinationPath $zip.FullName }
-    Remove-Item $tmp -Recurse -Force
+catch {
+    Remove-Item $Out -Recurse -Force -ErrorAction SilentlyContinue
+    Write-Host "Export failed, so nothing from this trial will be uploaded: $($_.Exception.Message)"
+    throw
 }
-$left = @(Get-ChildItem $Out -Recurse -File | Where-Object { $_.Extension -ne '.zip' -and (Test-Contains ([IO.File]::ReadAllBytes($_.FullName))) })
-if ($left) { throw "The token is still in $($left.Count) file(s); not uploading." }
-Write-Host "Removed the token from $redacted file(s) and deleted $removed binary file(s) that contained it."
-exit 0

@@ -83,6 +83,33 @@ Describe 'export-trial.ps1' {
         Expand-Archive "$out\shard.zip" "$TestDrive\check" -Force
         Get-Content "$TestDrive\check\trial.json" -Raw | Should -Not -Match ([regex]::Escape($secret))
     }
+
+    It 'cleans zips inside the run folder and the base64 form of the token' {
+        $home_ = Join-Path $TestDrive 'bench2'; $secret = 'github_pat_TEST' + ([guid]::NewGuid().ToString('n'))
+        $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($secret))
+        New-Item -ItemType Directory -Force "$home_\runs\r", "$TestDrive\inner" | Out-Null
+        Set-Content "$home_\runs\r\auth.log" "Authorization: Basic $b64"
+        Set-Content "$TestDrive\inner\env.txt" "COPILOT_GITHUB_TOKEN=$secret"
+        Compress-Archive "$TestDrive\inner\*" "$home_\runs\r\agent-made.zip"
+        $env:WINAPP_BENCH_SECRET = $secret
+        try { $r = Invoke-Script 'export-trial.ps1' @('-Out', (Join-Path $TestDrive 'export2'), '-BenchHome', $home_) } finally { $env:WINAPP_BENCH_SECRET = $null }
+        $r.Exit | Should -Be 0
+        Get-Content "$TestDrive\export2\runs\r\auth.log" -Raw | Should -Not -Match ([regex]::Escape($b64))
+        Expand-Archive "$TestDrive\export2\runs\r\agent-made.zip" "$TestDrive\check2" -Force
+        Get-Content "$TestDrive\check2\env.txt" -Raw | Should -Not -Match ([regex]::Escape($secret))
+    }
+
+    It 'leaves nothing to upload when it fails' {
+        $home_ = Join-Path $TestDrive 'bench3'; New-Item -ItemType Directory -Force "$home_\runs\r" | Out-Null
+        $secret = 'github_pat_TEST' + ([guid]::NewGuid().ToString('n'))
+        Set-Content "$home_\runs\r\runner.log" "token $secret"
+        # Named like a zip but isn't one, so the export fails partway through.
+        Set-Content "$home_\runs\r\broken.zip" 'not a zip'
+        $env:WINAPP_BENCH_SECRET = $secret
+        try { $r = Invoke-Script 'export-trial.ps1' @('-Out', (Join-Path $TestDrive 'export3'), '-BenchHome', $home_) } finally { $env:WINAPP_BENCH_SECRET = $null }
+        $r.Exit | Should -Not -Be 0
+        Test-Path (Join-Path $TestDrive 'export3') | Should -BeFalse
+    }
 }
 
 Describe 'prepare-runner.ps1' {

@@ -137,7 +137,9 @@ jobs:
 
       - name: Prepare this runner
         env:
-          WINAPP_BENCH_COPILOT_TOKEN: ${{ secrets.BENCHMARK_COPILOT_TOKEN }}
+          # Only a real run gets the token: a dry run needs no approval, so it must never see a secret, even one added
+          # later at repository level.
+          WINAPP_BENCH_COPILOT_TOKEN: ${{ !inputs.dry_run && secrets.BENCHMARK_COPILOT_TOKEN || '' }}
           EXPECTED_IMAGE: ${{ needs.plan.outputs.image_version }}
         run: ./benchmarks/actions/prepare-runner.ps1 -ExpectedImageVersion $env:EXPECTED_IMAGE
 
@@ -161,7 +163,7 @@ jobs:
       - name: Export the trial without the token
         if: always()
         env:
-          WINAPP_BENCH_SECRET: ${{ secrets.BENCHMARK_COPILOT_TOKEN }}
+          WINAPP_BENCH_SECRET: ${{ !inputs.dry_run && secrets.BENCHMARK_COPILOT_TOKEN || '' }}
         run: ./benchmarks/actions/export-trial.ps1 -Out export
 
       - name: Upload the trial

@@ -329,6 +329,70 @@ function Initialize-RunnerLayout {
     }
 }
 
+# In a Sandbox the agent sees only what is mapped in. On a runner it is an administrator on the same disk, so this
+# repository (checkers, reference solutions, every scenario and the git history) and any worktree of it (the product
+# under test) are put away while it works: written to one archive encrypted with a key that exists only in this
+# process, then deleted. Afterwards they come back exactly as they were.
+function Hide-RepoContent {
+    param([Parameter(Mandatory)][string]$Vault)
+    Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+    $top = (& git -C $PSScriptRoot rev-parse --show-toplevel).Trim()
+    $roots = @(@($top) + @(& git -C $top worktree list --porcelain | Where-Object { $_ -like 'worktree *' } | ForEach-Object { $_.Substring(9) }) |
+            ForEach-Object { [IO.Path]::GetFullPath($_).TrimEnd('\') } | Sort-Object -Unique)
+    $aes = [Security.Cryptography.Aes]::Create()
+    $fs = [IO.File]::Create($Vault)
+    try {
+        $cs = [Security.Cryptography.CryptoStream]::new($fs, $aes.CreateEncryptor(), [Security.Cryptography.CryptoStreamMode]::Write)
+        $zip = [IO.Compression.ZipArchive]::new($cs, [IO.Compression.ZipArchiveMode]::Create)
+        for ($i = 0; $i -lt $roots.Count; $i++) {
+            # Directories too (git needs its empty ref folders); links are recorded as they are, never followed.
+            foreach ($item in Get-ChildItem -LiteralPath $roots[$i] -Recurse -Force) {
+                $name = "$i/" + [IO.Path]::GetRelativePath($roots[$i], $item.FullName).Replace('\', '/')
+                if ($item.PSIsContainer) { [void]$zip.CreateEntry("$name/") }
+                else { [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $item.FullName, $name, [IO.Compression.CompressionLevel]::NoCompression) }
+            }
+        }
+        $zip.Dispose(); $cs.Dispose()
+    }
+    finally { $fs.Dispose() }
+    $hidden = [pscustomobject]@{ Vault = $Vault; Roots = $roots; Key = $aes.Key; IV = $aes.IV }
+    try {
+        foreach ($r in $roots) {
+            Get-ChildItem -LiteralPath $r -Force | Remove-Item -Recurse -Force
+            if (Get-ChildItem -LiteralPath $r -Force) { throw "$r could not be emptied." }
+        }
+    }
+    catch { Restore-RepoContent $hidden; throw "Couldn't put the repository away before the agent phase: $($_.Exception.Message)" }
+    return $hidden
+}
+
+function Restore-RepoContent {
+    param([Parameter(Mandatory)]$Hidden)
+    Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+    # Anything written into the emptied folders meanwhile goes first, so each comes back exactly as it was.
+    foreach ($r in $Hidden.Roots) { Get-ChildItem -LiteralPath $r -Force -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force }
+    $aes = [Security.Cryptography.Aes]::Create(); $aes.Key = $Hidden.Key; $aes.IV = $Hidden.IV
+    $plain = "$($Hidden.Vault).zip"
+    $in = [IO.File]::OpenRead($Hidden.Vault)
+    try {
+        $cs = [Security.Cryptography.CryptoStream]::new($in, $aes.CreateDecryptor(), [Security.Cryptography.CryptoStreamMode]::Read)
+        $out = [IO.File]::Create($plain); try { $cs.CopyTo($out) } finally { $out.Dispose(); $cs.Dispose() }
+    }
+    finally { $in.Dispose() }
+    $zip = [IO.Compression.ZipFile]::OpenRead($plain)
+    try {
+        foreach ($e in $zip.Entries) {
+            $slash = $e.FullName.IndexOf('/')
+            $dest = Join-Path $Hidden.Roots[[int]$e.FullName.Substring(0, $slash)] $e.FullName.Substring($slash + 1)
+            if ($e.FullName.EndsWith('/')) { New-Item -ItemType Directory -Force $dest | Out-Null; continue }
+            New-Item -ItemType Directory -Force (Split-Path $dest) | Out-Null
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($e, $dest, $true)
+        }
+    }
+    finally { $zip.Dispose() }
+    Remove-Item $plain, $Hidden.Vault -Force
+}
+
 function Get-RunnerEnvironment {
     # The environment a fresh sign-in on this runner gets (machine and user variables, as the Sandbox guest gets its own),
     # not the workflow step's: no GITHUB_* or runner variables, no token unless the agent phase adds it.
@@ -368,16 +432,15 @@ function Invoke-RunnerTrial {
     if ($prep.ExitCode -ne 0) { throw "prepare-system failed: $($prep.Text)" }
     # The token travels only in the agent phase's environment.
     $extra = @{}; if ($token) { $extra.COPILOT_GITHUB_TOKEN = $token }
-    $a = Invoke-RunnerPhase -Script 'C:\bench\harness\sandbox\run-agent.ps1' -Name 'run-agent' -TimeoutSeconds (($Task.TimeoutMinutes + 20) * 60) -Extra $extra
-    if ($a.TimedOut) { $Record.error = 'host timeout waiting for the agent phase' }
-    # In the Sandbox the harness folders are read-only; here the run is an administrator, so the checker gets fresh copies
-    # of them, and any change to the originals in this checkout is undone and recorded.
-    $changed = @(& git -C $PSScriptRoot status --porcelain -- lib sandbox 2>$null)
-    if ($changed) {
-        & git -C $PSScriptRoot checkout -- lib sandbox 2>$null
-        $Record.error = (@($Record.error, "the run changed the harness's own files ($($changed -join '; ')); restored before the checker") | Where-Object { $_ }) -join '; '
+    $hidden = Hide-RepoContent -Vault (Join-Path $stage 'repository.bin')
+    try {
+        $a = Invoke-RunnerPhase -Script 'C:\bench\harness\sandbox\run-agent.ps1' -Name 'run-agent' -TimeoutSeconds (($Task.TimeoutMinutes + 20) * 60) -Extra $extra
     }
+    finally { Restore-RepoContent $hidden }
+    if ($a.TimedOut) { $Record.error = 'host timeout waiting for the agent phase' }
+    # The checker gets the harness's own files, its checker and the private key only now that the agent is done.
     foreach ($d in 'lib', 'sandbox') { Remove-Item "C:\bench\harness\$d" -Recurse -Force -ErrorAction SilentlyContinue; Copy-Item (Join-Path $PSScriptRoot $d) "C:\bench\harness\$d" -Recurse -Force }
+    Copy-Item $Task.Check (Join-Path $Check 'check.ps1')
     if (Test-Path 'C:\bench\check') { Remove-Item 'C:\bench\check' -Recurse -Force }
     Copy-Item $Check 'C:\bench\check' -Recurse -Force
     Set-Content 'C:\bench\check\state-key.xml' $StateKey -Encoding utf8NoBOM
@@ -521,7 +584,8 @@ try {
         if ($run.Mode -eq 'solve') { Copy-Item $t.Solve (Join-Path $in 'solve.ps1') }
         # The wrong solution runs the same way as the reference one; only the expected result differs.
         if ($run.Mode -eq 'break') { Copy-Item $t.Break (Join-Path $in 'solve.ps1') }
-        Copy-Item $t.Check (Join-Path $check 'check.ps1')
+        # On a hosted runner the checker is staged only after the agent phase (Invoke-RunnerTrial).
+        if ($Isolation -eq 'Sandbox') { Copy-Item $t.Check (Join-Path $check 'check.ps1') }
         # The grader's state is encrypted in the Sandbox while the agent works; only the checker gets the private key.
         $stateKey = New-StateKeyPair
         Set-Content (Join-Path $in 'state-key.pub.xml') $stateKey.Public -Encoding utf8NoBOM

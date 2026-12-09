@@ -13,12 +13,17 @@
 .EXAMPLE
     pwsh benchmarks\actions\compare-validation.ps1 -Hosted .\validate-run -Box .\box-1-validate-w1.zip, .\box-1-validate-w1-rerun.zip -Json out.json
 #>
+# Named arguments only: a second -Box path must never bind to -Json and overwrite a result file.
+[CmdletBinding(PositionalBinding = $false)]
 param(
     [Parameter(Mandatory)][string]$Hosted,
     [Parameter(Mandatory)][string[]]$Box,
+    # The box's validation report (.md) for a rerun whose zip isn't available: its "  -> OK: solve (expected pass, got pass)" lines.
+    [string[]]$BoxReport,
     [string]$Json
 )
 $ErrorActionPreference = 'Stop'
+if ($Json -and [IO.Path]::GetExtension($Json) -ne '.json') { throw "-Json must name a .json file, not '$Json'." }
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 function Read-Rows([string]$Text) { @($Text -split "`n" | Where-Object { $_.Trim() } | ForEach-Object { $_ | ConvertFrom-Json }) }
@@ -41,6 +46,19 @@ foreach ($zipPath in $Box) {
     }
 }
 
+foreach ($md in $BoxReport) {
+    $current = $null
+    foreach ($line in Get-Content $md) {
+        if ($line -match '^\[\d+/\d+\]\s+\d+-(.+)-cli-only-(solve|break|noop)-\d+') { $current = @{ task = $Matches[1]; mode = $Matches[2] }; continue }
+        if ($current -and $line -match 'got (\w+)\)') {
+            $key = "$($current.task)|$($current.mode)"
+            if (-not $boxRows.ContainsKey($key) -or $boxRows[$key].taskStatus -eq 'harness_error') {
+                $boxRows[$key] = [pscustomobject]@{ task = $current.task; mode = $current.mode; taskStatus = $Matches[1]; checks = @(); error = $null; source = (Split-Path $md -Leaf) }
+            }
+            $current = $null
+        }
+    }
+}
 $hostedRows = @{}; $images = @{}
 foreach ($f in Get-ChildItem $Hosted -Recurse -Filter runs.jsonl) {
     foreach ($r in Read-Rows (Get-Content -Raw $f.FullName)) { $hostedRows["$($r.task)|$($r.mode)"] = $r }

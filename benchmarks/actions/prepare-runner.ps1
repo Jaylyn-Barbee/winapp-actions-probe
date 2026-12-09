@@ -100,6 +100,17 @@ if (-not (Test-Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run')) { Ne
 # Here it comes from the workflow secret, saved as this throwaway runner's user variable. The agent can read it, as it
 # can on a Dev Box, so the secret must be a fine-grained token with only the Copilot Requests permission.
 if ($env:WINAPP_BENCH_COPILOT_TOKEN) {
+    # Fail here, before any credits are spent, if the token has expired or been revoked. Only the expiry date is printed.
+    try {
+        $resp = Invoke-WebRequest -Uri 'https://api.github.com/user' -Headers @{ Authorization = "Bearer $env:WINAPP_BENCH_COPILOT_TOKEN"; 'User-Agent' = 'winapp-benchmark' } -UseBasicParsing -SkipHttpErrorCheck
+    }
+    catch { throw "Couldn't reach api.github.com to check the Copilot token: $($_.Exception.Message)" }
+    if ($resp.StatusCode -eq 401) {
+        throw 'The BENCHMARK_COPILOT_TOKEN secret is expired or revoked (GitHub answered 401). Create a new fine-grained token with only the Copilot Requests permission at https://github.com/settings/personal-access-tokens/new, then run: gh secret set BENCHMARK_COPILOT_TOKEN --env benchmark --repo <owner>/<repo>'
+    }
+    if ($resp.StatusCode -ne 200) { throw "Checking the Copilot token returned HTTP $($resp.StatusCode)." }
+    $expires = "$($resp.Headers['github-authentication-token-expiration'])"
+    Write-Host "Copilot token is valid$(if ($expires) { "; it expires $expires" } else { '; no expiry reported' })."
     [Environment]::SetEnvironmentVariable('COPILOT_GITHUB_TOKEN', $env:WINAPP_BENCH_COPILOT_TOKEN, 'User')
 } else { Write-Warning 'No WINAPP_BENCH_COPILOT_TOKEN: trials will have no Copilot sign-in. Fine for -PlanOnly and checker validation only.' }
 

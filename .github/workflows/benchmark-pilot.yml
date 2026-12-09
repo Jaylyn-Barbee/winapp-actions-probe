@@ -19,7 +19,7 @@ on:
         type: boolean
         default: true
       track:
-        description: app-builds (works today) or skill-scenarios (needs tasks\run.ps1 -Isolation Runner first)
+        description: app-builds or skill-scenarios (skill scenarios run one per fresh runner, since hosted runners have no Windows Sandbox)
         type: choice
         options: [app-builds, skill-scenarios]
         default: app-builds

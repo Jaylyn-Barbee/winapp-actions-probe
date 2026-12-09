@@ -437,6 +437,9 @@ function Stop-Run([string]$Reason, [int]$Code) {
 }
 
 # --- Trials --------------------------------------------------------------------------------------------------
+# Skill scenarios run in Windows Sandbox on a box. A GitHub-hosted runner (prepare-runner.ps1 names its lane actions-...) has no
+# Sandbox and runs one trial per runner, so the runner itself is the clean machine.
+$tasksIsolation = ($box -and "$($box.box)" -like 'actions-*') ? 'Runner' : 'Sandbox'
 $retryPolicy = $config.retry
 $consecutive = 0
 $unhealthyWarned = $false
@@ -506,7 +509,7 @@ foreach ($row in $mine) {
         } elseif ($config.tracks.($row.track).runner -eq 'apps') {
             Invoke-AppsTrial -Row ([pscustomobject]$row) -AttemptDir $attemptDir -RepoRoot $repo -Release $releaseName -Commit $commit -JudgeModel $judge -WinappDir $winappDir
         } else {
-            Invoke-TasksTrial -Row ([pscustomobject]$row) -AttemptDir $attemptDir -RepoRoot $repo -CopilotVersion $copilotVersion -WinappDir $winappDir -PluginDirs $pluginDirs
+            Invoke-TasksTrial -Row ([pscustomobject]$row) -AttemptDir $attemptDir -RepoRoot $repo -CopilotVersion $copilotVersion -WinappDir $winappDir -PluginDirs $pluginDirs -Isolation $tasksIsolation
         }
         $desk = Stop-DesktopSampler -Job $sampler -OutPath (Join-Path $attemptDir 'desktop-samples.json')
         if ($desk.lockedSamples) { Add-Intervention "Row $($row.row): the Windows lock screen showed in $($desk.lockedSamples) of $($desk.samples) samples during the trial (longest idle $($desk.maxIdleSeconds) s)." }

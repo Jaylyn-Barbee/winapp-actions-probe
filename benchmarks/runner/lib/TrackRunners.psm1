@@ -111,6 +111,7 @@ function Invoke-TasksTrial {
         '-Iterations', '1', '-OutDir', $out, '-CopilotVersion', $CopilotVersion)
     if ($WinappDir) { $argList += @('-Winapp', $WinappDir) }
     if ($PluginDirs) { $argList += @('-WinAppPlugin', $PluginDirs.winapp, '-WinUIPlugin', $PluginDirs.winui) }
+    if ($Isolation -ne 'Sandbox') { $argList += @('-Isolation', $Isolation) }
     $r = Invoke-LoggedCommand -File $pwsh -Arguments $argList -WorkingDirectory $RepoRoot -Environment @{} -LogPath (Join-Path $AttemptDir 'runner.log') -TimeoutMinutes $TimeoutMinutes
     $file = Get-ChildItem (Join-Path $out 'trials') -Filter *.json -File -ErrorAction SilentlyContinue | Select-Object -First 1
     return [pscustomobject]@{ TrialPath = ${file}?.FullName; ExitCode = $r.ExitCode; TimedOut = $r.TimedOut }

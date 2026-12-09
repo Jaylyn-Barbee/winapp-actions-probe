@@ -97,3 +97,24 @@ Describe 'prepare-runner.ps1' {
         Test-Path (Join-Path $TestDrive 'state') | Should -BeFalse
     }
 }
+
+Describe 'tasks\run.ps1 -Isolation Runner' {
+    BeforeAll {
+        $script:tasksRun = Join-Path $PSScriptRoot '..\..\tasks\run.ps1'
+        function Invoke-Tasks([hashtable]$Env, [string[]]$Arguments) {
+            $saved = @{}; foreach ($k in 'GITHUB_ACTIONS', 'ImageOS') { $saved[$k] = [Environment]::GetEnvironmentVariable($k); [Environment]::SetEnvironmentVariable($k, $Env[$k]) }
+            try { & $script:pwsh -NoProfile -File $script:tasksRun @Arguments 2>&1 | Out-String }
+            finally { foreach ($k in $saved.Keys) { [Environment]::SetEnvironmentVariable($k, $saved[$k]) } }
+        }
+    }
+
+    It 'refuses to run directly on a machine that is not a hosted runner' {
+        Invoke-Tasks @{} @('-Validate', '-Isolation', 'Runner', '-Task', 'winui-toolbar-names', '-ValidateMode', 'noop', '-OutDir', (Join-Path $TestDrive 'a')) |
+            Should -Match 'throwaway GitHub-hosted'
+    }
+
+    It 'refuses more than one run on one runner' {
+        Invoke-Tasks @{ ImageOS = 'win25' } @('-Validate', '-Isolation', 'Runner', '-Task', 'winui-toolbar-names', '-ValidateMode', 'solve,noop', '-OutDir', (Join-Path $TestDrive 'b')) |
+            Should -Match 'exactly one run per runner'
+    }
+}

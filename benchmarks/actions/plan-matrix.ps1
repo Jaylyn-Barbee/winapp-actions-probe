@@ -32,9 +32,6 @@ Import-Module (Join-Path $PSScriptRoot 'Credits.psm1') -Force
 $credits = Get-CreditTable
 if (-not $DryRun -and -not $PSBoundParameters.ContainsKey('MaxCredits')) { throw '-MaxCredits is required for a run that spends credits.' }
 
-if ($Track -eq 'skill-scenarios' -and -not (Get-Command (Join-Path $repo 'benchmarks\tasks\run.ps1')).Parameters.ContainsKey('Isolation')) {
-    throw 'Skill scenarios run each trial in Windows Sandbox, which GitHub-hosted runners do not have. They need tasks\run.ps1 -Isolation Runner (not built yet; see the evaluation report).'
-}
 $known = @($config.tracks.$Track.scenarios) + @($config.tracks.$Track.PSObject.Properties['candidates']?.Value)
 foreach ($s in $Scenario) { if ($s -notin $known) { throw "Scenario '$s' is not in run-config.json for $Track." } }
 foreach ($m in $Model) { if ($m -notin $config.models) { throw "Model '$m' is not in run-config.json." } }

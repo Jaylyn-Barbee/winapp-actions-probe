@@ -1,0 +1,76 @@
+name: Benchmark checker validation (GitHub-hosted runners)
+
+# Checks that each skill scenario's checker passes its reference solution (solve), rejects a wrong one (break) and
+# rejects doing nothing (noop), with one fresh runner per check instead of Windows Sandbox (tasks\run.ps1 -Isolation Runner).
+# No agent, no AI, no secrets: nothing here spends credits. Manual start only, never in a fork.
+on:
+  workflow_dispatch:
+    inputs:
+      product:
+        description: Published winapp release whose CLI the reference solutions use
+        type: string
+        default: v0.8.0
+      max_parallel:
+        description: Checks running at once
+        type: number
+        default: 20
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    if: (github.repository == 'microsoft/winappCli' || github.repository == 'Jaylyn-Barbee/winapp-actions-probe') && !github.event.repository.fork
+    name: ${{ matrix.task }} ${{ matrix.mode }}
+    runs-on: windows-2025
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ fromJSON(inputs.max_parallel) }}
+      matrix:
+        # The public wave 1 scenarios. Held-out scenarios never run in a public repository.
+        task: [find-api-pinned-ai-summary, find-api-secret-store, find-api-telemetry-upgrade, find-ui-price-range, find-ui-recipient-tokens,
+          find-ui-title-bar, manifest-from-exe-details, manifest-localized-name, manifest-new-logo, package-arch-bundle, package-in-place-update,
+          package-winui-self-contained, signing-drop-audit, signing-exe-in-package, signing-expiring-cert, ui-ledger-export, ui-order-board-on-hold,
+          ui-sync-retention, winui-delete-confirm, winui-dialog-crash, winui-startup-crash, winui-swatch-keyboard, winui-toolbar-names, winui-wpf-build-break]
+        mode: [solve, break, noop]
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prepare this runner
+        run: ./benchmarks/actions/prepare-runner.ps1
+
+      - name: Download winapp
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRODUCT: ${{ inputs.product }}
+        run: |
+          gh release download $env:PRODUCT -R microsoft/winappCli -p winappcli-x64.zip -O winappcli.zip --clobber
+          if ($LASTEXITCODE) { throw "Couldn't download winapp $env:PRODUCT." }
+          Expand-Archive winappcli.zip C:\winapp-bench\winapp -Force
+
+      - name: Run the checker
+        env:
+          TASK: ${{ matrix.task }}
+          MODE: ${{ matrix.mode }}
+        run: ./benchmarks/tasks/run.ps1 -Validate -Isolation Runner -Task $env:TASK -ValidateMode $env:MODE -Winapp C:\winapp-bench\winapp -OutDir "$env:RUNNER_TEMP\validate"
+
+      - name: Record the runner image
+        if: always()
+        run: |
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\validate" | Out-Null
+          [ordered]@{ imageOS = $env:ImageOS; imageVersion = $env:ImageVersion; cores = [Environment]::ProcessorCount } | ConvertTo-Json | Set-Content "$env:RUNNER_TEMP\validate\runner.json"
+
+      - name: Upload the result
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: check-${{ matrix.task }}-${{ matrix.mode }}
+          path: ${{ runner.temp }}/validate/
+          if-no-files-found: warn

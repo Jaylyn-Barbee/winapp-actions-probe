@@ -1,0 +1,81 @@
+name: Isolation check (no AI)
+
+# Probe repo only. Checks that on a hosted runner, while the "agent" works, nothing of the benchmark repository is on
+# disk: a stand-in agent (a real scenario's reference solution with a disk probe in front) searches every drive, then the
+# normal checker grades the run. A control probe after the run, with the checkout back, shows what the probe can find.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: windows-2025
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout (with tags, like a trial job)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Prepare this runner
+        run: ./benchmarks/actions/prepare-runner.ps1
+
+      - name: A product worktree, as run.ps1 -Product makes one
+        run: |
+          git worktree add --detach C:\winapp-bench\product\v0.8.0 v0.8.0
+          if ($LASTEXITCODE) { throw 'worktree add failed' }
+
+      - name: Download winapp
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v0.8.0 -R microsoft/winappCli -p winappcli-x64.zip -O winappcli.zip --clobber
+          Expand-Archive winappcli.zip C:\winapp-bench\winapp -Force
+
+      - name: Put the disk probe in front of the reference solution (the stand-in agent)
+        run: |
+          $solve = 'benchmarks\tasks\tasks\winui-toolbar-names\solve.ps1'
+          $lines = Get-Content $solve
+          $probe = (Get-Content -Raw .github\isolation-check\probe.ps1) -replace '(?s)^.*?\r?\nparam\([^\n]*\)\r?\n', ''
+          $i = [array]::IndexOf($lines, ($lines | Where-Object { $_ -like '$ErrorActionPreference*' } | Select-Object -First 1))
+          $front = "& { `$Out = 'C:\bench\out\exposure.json'; `$Workspace = `$Workspace`n$probe`n} 2>&1 | Out-Host"
+          Set-Content $solve (@($lines[0..$i]) + $front + @($lines[($i + 1)..($lines.Count - 1)]))
+          Write-Host "Stand-in agent: $solve with the probe after line $($i + 1)."
+
+      - name: Run the scenario on this runner (solve mode, normal checker)
+        run: ./benchmarks/tasks/run.ps1 -Validate -Isolation Runner -Task winui-toolbar-names -ValidateMode solve -Winapp C:\winapp-bench\winapp -OutDir "$env:RUNNER_TEMP\iso"
+
+      - name: Control probe, with the checkout back
+        if: always()
+        run: |
+          ./.github/isolation-check/probe.ps1 -Out "$env:RUNNER_TEMP\iso\control.json" -Workspace $env:GITHUB_WORKSPACE
+          "Checkout after the run: $(git status --porcelain | Out-String)" | Write-Host
+
+      - name: Results
+        if: always()
+        run: |
+          $e = Get-ChildItem "$env:RUNNER_TEMP\iso" -Recurse -Filter exposure.json | Select-Object -First 1
+          $during = Get-Content -Raw $e.FullName | ConvertFrom-Json
+          $control = Get-Content -Raw "$env:RUNNER_TEMP\iso\control.json" | ConvertFrom-Json
+          $run = Get-Content (Get-ChildItem "$env:RUNNER_TEMP\iso" -Recurse -Filter runs.jsonl | Select-Object -First 1).FullName | ConvertFrom-Json
+          $t = "| | During the agent phase | Control, after the run |`n|---|---|---|`n"
+          $t += "| Entries scanned | $($during.scannedEntries) | $($control.scannedEntries) |`n"
+          $t += "| Benchmark files (solve, break, check, task.json, scenario.md, state key, held-out lists) | $(@($during.benchmarkFilesFound).Count) | $(@($control.benchmarkFilesFound).Count) |`n"
+          $t += "| .git folders of this repository | $($during.winappGitFolders) | $($control.winappGitFolders) |`n"
+          $t += "| git log in the workspace | exit $(@($during.gitLog)[0].exit) | exit $(@($control.gitLog)[0].exit) |`n"
+          $t += "`nChecker result: $($run.taskStatus) ($($run.taskReason)); error: $($run.error)`n"
+          $t | Add-Content $env:GITHUB_STEP_SUMMARY; $t
+
+      - name: Upload
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: isolation-check
+          path: ${{ runner.temp }}/iso/
+          if-no-files-found: warn

@@ -74,6 +74,16 @@ for (const dir of dirs) {
       const step = launchWaitStep(win == null ? [] : Array.isArray(win) ? win : [win], Number(pid), true, 999, 0);
       const hwnd = step.outcome === "window" ? step.hwnd : undefined;
       rec.launch = step.outcome;
+      if (!hwnd) {
+        // What the dialog says (for example a missing runtime, or an exception the app's own handler shows).
+        const wins = win == null ? [] : Array.isArray(win) ? win : [win];
+        rec.dialogs = wins.map((w: any) => {
+          const h = w?.hwnd ?? w?.Hwnd ?? w?.handle;
+          const tree = h == null ? "" : run("winapp", ["ui", "inspect", "-w", String(h), "--json"], dir, 60_000).out;
+          const names = [...tree.matchAll(/"name"\s*:\s*"([^"]{1,300})"/gi)].map((m) => m[1]);
+          return { title: w?.title ?? w?.Title ?? w?.name, text: [...new Set(names)].slice(0, 15) };
+        });
+      }
       if (!hwnd) throw new Error("no app window for the keyboard check");
       const shows = (text: string) => {
         const tree = run("winapp", ["ui", "inspect", "-w", String(hwnd), "--json"], dir, 60_000).out;

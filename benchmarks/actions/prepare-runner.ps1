@@ -49,14 +49,16 @@ foreach ($sdk in @($runnerProfile.pins.dotnetSdks)) {
     # dotnet-install.ps1 throws when it fails; the pin check below confirms the exact SDK list.
     & $installer -Version $sdk -InstallDir $dotnetRoot -NoPath
 }
-# For each .NET version runner-profile.json pins, the base runtime (Microsoft.NETCore.App) and the Windows desktop runtime
-# (Microsoft.WindowsDesktop.App), as setup-runner.ps1 adds them on a box, so an app built for .NET 8, 9 or 10 without
-# a bundled runtime can launch. The desktop runtime's zip holds only Microsoft.WindowsDesktop.App, and a WinUI app
-# needs only the base runtime, so both are installed.
+# For each .NET version runner-profile.json pins: the base runtime (Microsoft.NETCore.App) and the Windows desktop runtime
+# (Microsoft.WindowsDesktop.App), installed and checked by the same rule setup-runner.ps1 uses on a box (DevBox.psm1), so
+# an app built for .NET 8, 9 or 10 without a bundled runtime can launch.
+Import-Module (Join-Path $repo 'benchmarks\runner\lib\DevBox.psm1') -Force
 $arch = $env:PROCESSOR_ARCHITECTURE -eq 'ARM64' ? 'arm64' : 'x64'
 $runtimePins = @($runnerProfile.pins.PSObject.Properties['dotnetRuntimes']?.Value | Where-Object { $_ })
+$have = Get-BenchDotnet -StateDir $StateDir
 foreach ($rt in $runtimePins) {
-    foreach ($kind in 'dotnet', 'windowsdesktop') { & $installer -Runtime $kind -Version $rt -InstallDir $dotnetRoot -Architecture $arch -NoPath }
+    if ($rt -notin @($have.coreRuntimes)) { & $installer -Runtime dotnet -Version $rt -InstallDir $dotnetRoot -Architecture $arch -NoPath }
+    if ($rt -notin @($have.runtimes)) { & $installer -Runtime windowsdesktop -Version $rt -InstallDir $dotnetRoot -Architecture $arch -NoPath }
 }
 
 # --- Windows SDK Build Tools in the NuGet cache (what winapp and the tasks harness use) --------------------------
@@ -81,14 +83,9 @@ if ($buildTools) {
 # --- Every pin this job controls, checked before any credit is spent --------------------------------------------------
 $sdks = @(& (Join-Path $dotnetRoot 'dotnet.exe') --list-sdks | ForEach-Object { ($_ -split ' ')[0] })
 if ((($sdks | Sort-Object) -join ',') -ne ((@($runnerProfile.pins.dotnetSdks) | Sort-Object) -join ',')) { throw "The benchmark's .NET has SDKs $($sdks -join ', '); runner-profile.json pins $($runnerProfile.pins.dotnetSdks -join ', ')." }
-Import-Module (Join-Path $repo 'benchmarks\runner\lib\DevBox.psm1') -Force
-$runtimes = @((Get-BenchDotnet -StateDir $StateDir).runtimes)
-$runtimeGap = Get-DotnetRuntimeMismatch -Have $runtimes -Pins $runtimePins
+$bench = Get-BenchDotnet -StateDir $StateDir
+$runtimeGap = Get-DotnetRuntimeMismatch -Desktop $bench.runtimes -Core $bench.coreRuntimes -Pins $runtimePins -Root $dotnetRoot
 if ($runtimeGap) { throw $runtimeGap }
-# Every pinned version must be there as both runtimes, as setup-runner.ps1's preflight requires on a box.
-$listed = @(& (Join-Path $dotnetRoot 'dotnet.exe') --list-runtimes | ForEach-Object { if ($_ -match '^(\S+) (\S+)') { "$($Matches[1]) $($Matches[2])" } })
-$missing = @(foreach ($rt in $runtimePins) { foreach ($name in 'Microsoft.NETCore.App', 'Microsoft.WindowsDesktop.App') { if ("$name $rt" -notin $listed) { "$name $rt" } } })
-if ($missing) { throw "The benchmark's .NET is missing pinned runtimes: $($missing -join ', '). It has: $($listed -join ', ')." }
 $copilotPin = (Get-Content -Raw (Join-Path $repo 'benchmarks\apps\package.json') | ConvertFrom-Json).overrides.'@github/copilot'
 if ($copilotPin -ne $runnerProfile.pins.copilotCli) { throw "benchmarks\apps\package.json pins Copilot CLI $copilotPin; runner-profile.json pins $($runnerProfile.pins.copilotCli)." }
 Write-Host "Pins: .NET SDK $($sdks -join ', '), runtimes $($runtimePins -join ', ') (base and desktop), Build Tools $buildTools, Copilot CLI $copilotPin (run.ps1 refuses a copilot.exe that reports another version)."

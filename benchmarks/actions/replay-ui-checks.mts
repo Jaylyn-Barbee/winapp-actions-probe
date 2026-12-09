@@ -51,6 +51,7 @@ for (const dir of dirs) {
     const stage = join("C:\\winapp-stage", `${basename(csproj, ".csproj")}_${randomBytes(4).toString("hex")}`);
     mkdirSync("C:\\winapp-stage", { recursive: true });
     let launchArgs = ["run", csproj, "--no-build", "--detach", "--clean", "--arch", platform, "-p", `Platform=${platform}`, "--output-appx-directory", stage, "--json"];
+    const launchedAt = new Date(Date.now() - 5_000).toISOString();
     let launch = run("winapp", launchArgs, dir, 120_000);
     if (launch.code !== 0 && /apply to unpackaged apps/i.test(launch.out)) {
       launchArgs = launchArgs.filter((a, k) => a !== "--clean" && a !== "--output-appx-directory" && launchArgs[k - 1] !== "--output-appx-directory");
@@ -83,6 +84,10 @@ for (const dir of dirs) {
           const names = [...tree.matchAll(/"name"\s*:\s*"([^"]{1,300})"/gi)].map((m) => m[1]);
           return { title: w?.title ?? w?.Title ?? w?.name, text: [...new Set(names)].slice(0, 15) };
         });
+        // Why it stopped, when it crashed: the .NET Runtime and Application Error entries since the launch.
+        const ev = run("powershell.exe", ["-NoProfile", "-Command",
+          `Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = '.NET Runtime', 'Application Error'; StartTime = [datetime]'${launchedAt}' } -ErrorAction SilentlyContinue | Select-Object -First 3 | ForEach-Object { $_.ProviderName + ': ' + ($_.Message -replace '\\s+', ' ').Substring(0, [Math]::Min(1200, $_.Message.Length)) }`], dir, 60_000);
+        rec.crash = ev.out.trim().split(/\r?\n/).filter(Boolean);
       }
       if (!hwnd) throw new Error("no app window for the keyboard check");
       const shows = (text: string) => {

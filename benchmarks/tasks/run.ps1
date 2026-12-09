@@ -22,6 +22,11 @@ param(
     [string]$WinAppPlugin,
     [string]$WinUIPlugin,
     [switch]$KeepSandbox,
+    # Sandbox (default): every run in a fresh Windows Sandbox. Runner: this machine is a throwaway GitHub-hosted runner
+    # that does exactly one run, so the runner itself is the clean machine (hosted runners have no Windows Sandbox).
+    [ValidateSet('Sandbox', 'Runner')][string]$Isolation = 'Sandbox',
+    # With -Validate: only these checker modes: solve, break, noop (one per runner with -Isolation Runner).
+    [string[]]$ValidateMode,
     [switch]$Plan,
     [switch]$Lint,
     [string]$Summarize
@@ -109,6 +114,7 @@ $configs = if ($Configuration) { Split-List $Configuration } else { @($config.co
 foreach ($c in $configs) { [void](Get-ConfigurationSpec $c) }
 $models = if ($Model) { Split-List $Model } else { @($config.models) }
 $iterationCount = if ($Iterations) { $Iterations } else { [int]$config.iterations }
+if ($ValidateMode -and -not $Validate) { throw '-ValidateMode is only for checker validation (-Validate); without it this would start agent runs.' }
 
 if ($Variant) {
     if (-not $Validate) { throw '-Variant is only for checker validation (-Validate); agent runs always use random setup.' }
@@ -139,9 +145,12 @@ if (-not $Validate -and 'cli-plus-skills' -in $configs) {
     }
 }
 if ($Validate) {
+    $ValidateMode = Split-List $ValidateMode
+    foreach ($m in $ValidateMode) { if ($m -notin 'solve', 'break', 'noop') { throw "-ValidateMode takes solve, break and noop, not '$m'." } }
     # Checker validation: the reference solution must pass; doing nothing and a realistic wrong solution must fail.
     foreach ($t in $tasks) {
         foreach ($mode in 'solve', 'break', 'noop') {
+            if ($ValidateMode -and $mode -notin $ValidateMode) { continue }
             if ($mode -eq 'solve' -and -not $t.Solve) { continue }
             if ($mode -eq 'break' -and -not $t.Break) { continue }
             $runList.Add([pscustomobject]@{ Task = $t; Configuration = 'cli-only'; Model = $mode; Iteration = 1; Mode = $mode })
@@ -164,6 +173,20 @@ if ($Plan) {
     return
 }
 
+# --- Isolation -------------------------------------------------------------------------------
+if ($Isolation -eq 'Runner') {
+    # A run changes the machine as administrator (packages, certificates, settings), so only a machine thrown away after
+    # one run can stand in for the Sandbox. ImageOS is set only on GitHub-hosted runner images (not on self-hosted runners,
+    # which persist) and survives benchmarks\run.ps1's environment reset, which drops the runner's own variables.
+    if (-not ($env:ImageOS -or $env:RUNNER_ENVIRONMENT -eq 'github-hosted')) { throw '-Isolation Runner runs directly on this machine as administrator, so it is only for throwaway GitHub-hosted runners. Use the default Sandbox isolation elsewhere.' }
+    if ($runList.Count -ne 1) { throw "-Isolation Runner does exactly one run per runner, so no run sees another's changes; this selection has $($runList.Count). Pick one task, configuration, model and (with -Validate) -ValidateMode." }
+    if ($KeepSandbox) { throw '-KeepSandbox has no meaning with -Isolation Runner.' }
+    # The guarded real-input helpers (lib\WinUICheck.psm1) allow real mouse and keyboard input only on a disposable machine.
+    $env:WINAPP_BENCH_REAL_INPUT = '1'
+    # Agents and checkers get only the benchmark's pinned .NET as C:\Program Files\dotnet, never the image's many SDKs.
+    if (-not $env:WINAPP_BENCH_DOTNET -and $benchDotnet.sdks) { $env:WINAPP_BENCH_DOTNET = $benchDotnet.root }
+}
+
 # --- Prerequisites ---------------------------------------------------------------------------
 # Copilot inside the Sandbox signs in with the same token Copilot CLI uses on this machine (the apps runs use it too), found
 # in Copilot CLI's own order (see Get-CopilotSignIn). Passed to the sandbox in memory only, never logged.
@@ -174,11 +197,14 @@ if (-not $Validate) {
     $token = $signIn.Token
     Write-Host "Copilot sign-in for the Sandbox: from $($signIn.Source)"
 }
-$wsb = (Get-Command wsb -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1)
-if (-not $wsb) { throw 'The Windows Sandbox CLI (wsb) is not available. Enable Windows Sandbox (Windows 11 24H2+) and retry.' }
-$wsb = $wsb.Source
-$running = @((& $wsb list --raw | ConvertFrom-Json).WindowsSandboxEnvironments | ForEach-Object Id)
-if (@($running).Count) { throw "A Windows Sandbox is already running ($(@($running) -join ', ')). Windows allows one at a time; close it first. This script never stops a Sandbox it did not start." }
+$wsb = $null
+if ($Isolation -eq 'Sandbox') {
+    $wsb = (Get-Command wsb -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1)
+    if (-not $wsb) { throw 'The Windows Sandbox CLI (wsb) is not available. Enable Windows Sandbox (Windows 11 24H2+) and retry.' }
+    $wsb = $wsb.Source
+    $running = @((& $wsb list --raw | ConvertFrom-Json).WindowsSandboxEnvironments | ForEach-Object Id)
+    if (@($running).Count) { throw "A Windows Sandbox is already running ($(@($running) -join ', ')). Windows allows one at a time; close it first. This script never stops a Sandbox it did not start." }
+}
 
 # --- Tools cache: Copilot CLI build, winapp, SDK tools, harness apps ----------------------------
 $cache = Join-Path $env:LOCALAPPDATA 'winapp-task-bench\tools'
@@ -279,6 +305,85 @@ $trialCommit = (& git -C $PSScriptRoot rev-parse HEAD).Trim()
 $infoPath = Join-Path $OutDir 'run-info.json'
 if (Test-Path $infoPath) { $infoPath = Join-Path $OutDir "run-info-$stamp.json" }
 $info | ConvertTo-Json -Depth 6 | Set-Content $infoPath -Encoding utf8NoBOM
+
+# --- Runner plumbing (-Isolation Runner) -------------------------------------------------------
+# The same three phases the Sandbox runs (prepare-system, run-agent, run-check), run directly on this throwaway runner in
+# its signed-in desktop session, with the same paths the in-Sandbox scripts expect.
+function Initialize-RunnerLayout {
+    param([object[]]$Maps)
+    foreach ($m in $Maps) {
+        $target = $m.Sandbox.TrimEnd('\')
+        # This machine already has the Visual C++ runtime, and copying over loaded DLLs fails.
+        if ($target -ieq 'C:\bench\harness\vcruntime') { continue }
+        if ([IO.Path]::GetFullPath($m.Host).TrimEnd('\') -ieq $target) { continue }
+        if (Test-Path $target) {
+            # The image's own .NET moves aside, so C:\Program Files\dotnet is the benchmark's pinned .NET, as in the Sandbox.
+            if ($target -ieq 'C:\Program Files\dotnet') { Rename-Item $target 'dotnet-image' -ErrorAction Stop } else { Remove-Item $target -Recurse -Force }
+        }
+        New-Item -ItemType Directory -Force (Split-Path $target) | Out-Null
+        if ($target -in 'C:\bench\in', 'C:\bench\harness\lib', 'C:\bench\harness\sandbox') {
+            # Small, and the checker must get the harness's own copies: copied, so the run can't change the originals.
+            Copy-Item $m.Host $target -Recurse -Force
+        }
+        else { New-Item -ItemType Junction -Path $target -Target $m.Host | Out-Null }
+    }
+}
+
+function Get-RunnerEnvironment {
+    # The environment a fresh sign-in on this runner gets (machine and user variables, as the Sandbox guest gets its own),
+    # not the workflow step's: no GITHUB_* or runner variables, no token unless the agent phase adds it.
+    $e = [ordered]@{}
+    foreach ($k in 'ALLUSERSPROFILE', 'APPDATA', 'COMPUTERNAME', 'ComSpec', 'HOMEDRIVE', 'HOMEPATH', 'LOCALAPPDATA', 'NUMBER_OF_PROCESSORS', 'OS', 'PATHEXT',
+        'PROCESSOR_ARCHITECTURE', 'PROCESSOR_IDENTIFIER', 'ProgramData', 'ProgramFiles', 'ProgramFiles(x86)', 'ProgramW6432', 'CommonProgramFiles',
+        'CommonProgramFiles(x86)', 'CommonProgramW6432', 'PUBLIC', 'SystemDrive', 'SystemRoot', 'TEMP', 'TMP', 'USERDOMAIN', 'USERNAME', 'USERPROFILE', 'windir') {
+        $v = [Environment]::GetEnvironmentVariable($k); if ($v) { $e[$k] = $v }
+    }
+    foreach ($scope in 'Machine', 'User') {
+        foreach ($kv in [Environment]::GetEnvironmentVariables($scope).GetEnumerator()) {
+            $k = [string]$kv.Key
+            if ($k -ieq 'Path' -or $k -match '^(COPILOT_|GH_TOKEN$|GITHUB_TOKEN$|DOTNET_ROOT)') { continue }
+            $e[$k] = [Environment]::ExpandEnvironmentVariables([string]$kv.Value)
+        }
+    }
+    $e['PATH'] = ((@([Environment]::GetEnvironmentVariable('Path', 'Machine'), [Environment]::GetEnvironmentVariable('Path', 'User')) | Where-Object { $_ }) -join ';')
+    $e['WINAPP_BENCH_REAL_INPUT'] = '1'
+    return $e
+}
+
+function Invoke-RunnerPhase {
+    param([string]$Script, [string]$Name, [int]$TimeoutSeconds, [hashtable]$Extra = @{})
+    $envMap = Get-RunnerEnvironment
+    foreach ($k in $Extra.Keys) { $envMap[$k] = $Extra[$k] }
+    $logDir = Join-Path $stage 'runner-logs'; New-Item -ItemType Directory -Force $logDir | Out-Null
+    $r = Invoke-LoggedProcess -FilePath 'C:\Program Files\PowerShell\7\pwsh.exe' -Arguments @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $Script) `
+        -WorkingDirectory 'C:\bench' -Environment $envMap -StdoutPath "$logDir\$Name.out" -StderrPath "$logDir\$Name.err" -TimeoutSeconds $TimeoutSeconds
+    $text = (Get-Content -Raw "$logDir\$Name.out" -ErrorAction SilentlyContinue) + (Get-Content -Raw "$logDir\$Name.err" -ErrorAction SilentlyContinue)
+    return [pscustomobject]@{ ExitCode = $r.ExitCode; TimedOut = $r.TimedOut; Text = $text; DurationMs = $r.DurationMs }
+}
+
+function Invoke-RunnerTrial {
+    param([object[]]$Maps, [string]$Check, $Record, $Task, [string]$StateKey)
+    Initialize-RunnerLayout -Maps $Maps
+    $prep = Invoke-RunnerPhase -Script 'C:\bench\harness\sandbox\prepare-system.ps1' -Name 'prepare-system' -TimeoutSeconds 300
+    if ($prep.ExitCode -ne 0) { throw "prepare-system failed: $($prep.Text)" }
+    # The token travels only in the agent phase's environment.
+    $extra = @{}; if ($token) { $extra.COPILOT_GITHUB_TOKEN = $token }
+    $a = Invoke-RunnerPhase -Script 'C:\bench\harness\sandbox\run-agent.ps1' -Name 'run-agent' -TimeoutSeconds (($Task.TimeoutMinutes + 20) * 60) -Extra $extra
+    if ($a.TimedOut) { $Record.error = 'host timeout waiting for the agent phase' }
+    # In the Sandbox the harness folders are read-only; here the run is an administrator, so the checker gets fresh copies
+    # of them, and any change to the originals in this checkout is undone and recorded.
+    $changed = @(& git -C $PSScriptRoot status --porcelain -- lib sandbox 2>$null)
+    if ($changed) {
+        & git -C $PSScriptRoot checkout -- lib sandbox 2>$null
+        $Record.error = (@($Record.error, "the run changed the harness's own files ($($changed -join '; ')); restored before the checker") | Where-Object { $_ }) -join '; '
+    }
+    foreach ($d in 'lib', 'sandbox') { Remove-Item "C:\bench\harness\$d" -Recurse -Force -ErrorAction SilentlyContinue; Copy-Item (Join-Path $PSScriptRoot $d) "C:\bench\harness\$d" -Recurse -Force }
+    if (Test-Path 'C:\bench\check') { Remove-Item 'C:\bench\check' -Recurse -Force }
+    Copy-Item $Check 'C:\bench\check' -Recurse -Force
+    Set-Content 'C:\bench\check\state-key.xml' $StateKey -Encoding utf8NoBOM
+    $c = Invoke-RunnerPhase -Script 'C:\bench\harness\sandbox\run-check.ps1' -Name 'run-check' -TimeoutSeconds 1800
+    if ($c.TimedOut) { $Record.error = (@($Record.error, 'checker timed out') | Where-Object { $_ }) -join '; ' }
+}
 
 # --- Sandbox plumbing ---------------------------------------------------------------------------
 function Invoke-Wsb {
@@ -420,7 +525,8 @@ try {
         # The grader's state is encrypted in the Sandbox while the agent works; only the checker gets the private key.
         $stateKey = New-StateKeyPair
         Set-Content (Join-Path $in 'state-key.pub.xml') $stateKey.Public -Encoding utf8NoBOM
-        Set-Content (Join-Path $check 'state-key.xml') $stateKey.Private -Encoding utf8NoBOM
+        # On a hosted runner the agent shares this machine, so the key stays in memory until the agent phase is over.
+        if ($Isolation -eq 'Sandbox') { Set-Content (Join-Path $check 'state-key.xml') $stateKey.Private -Encoding utf8NoBOM }
         Get-RunInput -Task $t -Spec $spec -RunId $runId -Mode $run.Mode -Model $run.Model -CopilotVersion $pinned -Variant $Variant | ConvertTo-Json | Set-Content (Join-Path $in 'run.json') -Encoding utf8NoBOM
 
         $record = [ordered]@{
@@ -453,26 +559,30 @@ try {
                 @{ Host = $in; Sandbox = 'C:\bench\in'; ReadOnly = $true }
                 @{ Host = $runOut; Sandbox = 'C:\bench\out'; ReadOnly = $false }
             )
-            $sandboxId = Start-BenchSandbox -Maps $maps
-            $prep = Invoke-Wsb -Arguments @('exec', '--id', $sandboxId, '-r', 'System', '-c', "$pwshGuest -File C:\bench\harness\sandbox\prepare-system.ps1", '--raw') -TimeoutSeconds 300
-            if ($prep.GuestExitCode -ne 0) { throw "prepare-system failed: $($prep.Text)" }
-            # Once per Sandbox, before the agent: a release run needs the pinned guest build; a dev run warns once.
-            $sandboxOs = Read-SandboxOs -Id $sandboxId -OutDir $runOut
-            $osVerdict = Get-SandboxBuildVerdict -Observed $sandboxOs.build -Pin $sandboxBuildPin -Release $trialRelease
-            if ($osVerdict.Action -eq 'stop') { $osStop = $osVerdict.Message; throw $osStop }
-            if ($osVerdict.Action -eq 'warn' -and -not $sandboxBuildWarned) { Write-Host $osVerdict.Message -ForegroundColor Yellow; $sandboxBuildWarned = $true }
+            if ($Isolation -eq 'Runner') {
+                Invoke-RunnerTrial -Maps $maps -Check $check -Record $record -Task $t -StateKey $stateKey.Private
+            }
+            else {
+                $sandboxId = Start-BenchSandbox -Maps $maps
+                $prep = Invoke-Wsb -Arguments @('exec', '--id', $sandboxId, '-r', 'System', '-c', "$pwshGuest -File C:\bench\harness\sandbox\prepare-system.ps1", '--raw') -TimeoutSeconds 300
+                if ($prep.GuestExitCode -ne 0) { throw "prepare-system failed: $($prep.Text)" }
+                # Once per Sandbox, before the agent: a release run needs the pinned guest build; a dev run warns once.
+                $sandboxOs = Read-SandboxOs -Id $sandboxId -OutDir $runOut
+                $osVerdict = Get-SandboxBuildVerdict -Observed $sandboxOs.build -Pin $sandboxBuildPin -Release $trialRelease
+                if ($osVerdict.Action -eq 'stop') { $osStop = $osVerdict.Message; throw $osStop }
+                if ($osVerdict.Action -eq 'warn' -and -not $sandboxBuildWarned) { Write-Host $osVerdict.Message -ForegroundColor Yellow; $sandboxBuildWarned = $true }
+                # The token travels only on the guest command line and in the agent's environment.
+                Confirm-BenchLogin $sandboxId
+                $tokenSet = if ($token) { "`$env:COPILOT_GITHUB_TOKEN='$token'; " } else { '' }
+                $agentCmd = "$pwshGuest -Command `"$tokenSet& C:\bench\harness\sandbox\run-agent.ps1`""
+                $a = Invoke-Wsb -Arguments @('exec', '--id', $sandboxId, '-r', 'ExistingLogin', '-c', $agentCmd, '--raw') -TimeoutSeconds (($t.TimeoutMinutes + 20) * 60)
+                if ($a.TimedOut) { $record.error = 'host timeout waiting for the agent phase' }
 
-            # The token travels only on the guest command line and in the agent's environment.
-            Confirm-BenchLogin $sandboxId
-            $tokenSet = if ($token) { "`$env:COPILOT_GITHUB_TOKEN='$token'; " } else { '' }
-            $agentCmd = "$pwshGuest -Command `"$tokenSet& C:\bench\harness\sandbox\run-agent.ps1`""
-            $a = Invoke-Wsb -Arguments @('exec', '--id', $sandboxId, '-r', 'ExistingLogin', '-c', $agentCmd, '--raw') -TimeoutSeconds (($t.TimeoutMinutes + 20) * 60)
-            if ($a.TimedOut) { $record.error = 'host timeout waiting for the agent phase' }
-
-            Confirm-BenchLogin $sandboxId
-            [void](Invoke-Wsb -Arguments @('share', '--id', $sandboxId, '-f', $check, '-s', 'C:\bench\check', '--raw') -TimeoutSeconds 120)
-            $c = Invoke-Wsb -Arguments @('exec', '--id', $sandboxId, '-r', 'ExistingLogin', '-c', "$pwshGuest -File C:\bench\harness\sandbox\run-check.ps1", '--raw') -TimeoutSeconds 1800
-            if ($c.TimedOut) { $record.error = (@($record.error, 'checker timed out') | Where-Object { $_ }) -join '; ' }
+                Confirm-BenchLogin $sandboxId
+                [void](Invoke-Wsb -Arguments @('share', '--id', $sandboxId, '-f', $check, '-s', 'C:\bench\check', '--raw') -TimeoutSeconds 120)
+                $c = Invoke-Wsb -Arguments @('exec', '--id', $sandboxId, '-r', 'ExistingLogin', '-c', "$pwshGuest -File C:\bench\harness\sandbox\run-check.ps1", '--raw') -TimeoutSeconds 1800
+                if ($c.TimedOut) { $record.error = (@($record.error, 'checker timed out') | Where-Object { $_ }) -join '; ' }
+            }
         }
         catch { $record.error = $_.Exception.Message }
         finally {

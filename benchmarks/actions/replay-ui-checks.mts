@@ -73,6 +73,7 @@ for (const dir of dirs) {
       const win = parse(run("winapp", ["ui", "list-windows", "-a", String(pid), "--json"], dir, 30_000).out);
       const step = launchWaitStep(win == null ? [] : Array.isArray(win) ? win : [win], Number(pid), true, 999, 0);
       const hwnd = step.outcome === "window" ? step.hwnd : undefined;
+      rec.launch = step.outcome;
       if (!hwnd) throw new Error("no app window for the keyboard check");
       const shows = (text: string) => {
         const tree = run("winapp", ["ui", "inspect", "-w", String(hwnd), "--json"], dir, 60_000).out;

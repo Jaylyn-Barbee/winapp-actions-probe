@@ -9,6 +9,10 @@ on:
         description: Times to replay each app
         type: number
         default: 3
+      apps_url:
+        description: "A zip of app source folders to build and replay (default: the 7 valid apps from pilot part A)"
+        type: string
+        default: https://github.com/Jaylyn-Barbee/winapp-actions-probe/releases/download/replay-apps-1/hosted-apps.zip
 
 permissions:
   contents: read
@@ -33,7 +37,8 @@ jobs:
       - name: Replay
         env:
           REPEAT: ${{ inputs.repeat }}
-        run: ./benchmarks/actions/replay-ui-checks.ps1 -Out replay -Label hosted-runner -Repeat ([int]$env:REPEAT) -ExportPackagesTo replay/packages.zip
+          APPS_URL: ${{ inputs.apps_url }}
+        run: ./benchmarks/actions/replay-ui-checks.ps1 -Out replay -Label hosted-runner -Repeat ([int]$env:REPEAT) -AppsUrl $env:APPS_URL -ExportPackagesTo replay/packages.zip
 
       - name: Which packages each app restored
         if: always()

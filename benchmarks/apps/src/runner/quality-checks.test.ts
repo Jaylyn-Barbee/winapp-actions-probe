@@ -8,6 +8,9 @@ import {
   evaluateOnlyDialog,
   evaluateExitedBeforeWindow,
   launchWaitStep,
+  parseAppTarget,
+  formatAppTarget,
+  parseJudgeNanoAiu,
   evaluateReady,
   evaluateNativeAot,
   evaluateSourceChecks,
@@ -236,4 +239,39 @@ test("the launch wait passes a real window, fails an exit, and leaves a slow sta
   // A window owned by another process (for example an earlier instance of the same app) doesn't count.
   assert.equal(launchWaitStep([{ ...app, processId: 7 }], 42, true, 5, 30).outcome, "waiting");
   assert.equal(launchWaitStep([{ ...app, processId: 7 }], 42, false, 5, 30).outcome, "exited");
+});
+
+test("the app's .NET target is read from dotnet msbuild -getProperty output", () => {
+  const out = (p: Record<string, string>) => `${JSON.stringify({ Properties: p }, null, 2)}\r\n`;
+  const packaged = parseAppTarget(out({ TargetFramework: "net8.0-windows10.0.19041.0", SelfContained: "", WindowsPackageType: "" }));
+  assert.deepEqual(packaged, { targetFramework: "net8.0-windows10.0.19041.0", selfContained: false, packaged: true });
+  assert.equal(formatAppTarget(packaged), "net8.0");
+
+  const unpackaged = parseAppTarget(out({ TargetFramework: "net10.0-windows10.0.26100.0", SelfContained: "true", WindowsPackageType: "None" }));
+  assert.deepEqual(unpackaged, { targetFramework: "net10.0-windows10.0.26100.0", selfContained: true, packaged: false });
+  assert.equal(formatAppTarget(unpackaged), "net10.0 self-contained");
+
+  // A multi-targeted project, an error, or no output records null fields instead of failing the trial.
+  const unknown = { targetFramework: null, selfContained: null, packaged: null };
+  assert.deepEqual(parseAppTarget(out({ TargetFramework: "", SelfContained: "", WindowsPackageType: "" })), unknown);
+  assert.deepEqual(parseAppTarget("error MSB1009: Project file does not exist."), unknown);
+  assert.deepEqual(parseAppTarget(null), unknown);
+  assert.equal(formatAppTarget(undefined), "—");
+});
+
+test("the judge's credits are the last cumulative totalNanoAiu in its session log", () => {
+  const ev = (type: string, data: object) => JSON.stringify({ type, data });
+  const log = [
+    ev("session.start", {}),
+    ev("session.usage_checkpoint", { totalNanoAiu: 1000 }),
+    "not json",
+    ev("assistant.usage", { totalNanoAiu: 999999 }),
+    ev("session.usage_checkpoint", { totalNanoAiu: 24213310000 }),
+    "",
+  ].join("\r\n");
+  assert.equal(parseJudgeNanoAiu(log), 24213310000);
+  assert.equal(parseJudgeNanoAiu(log + ev("session.shutdown", { totalNanoAiu: 25000000000 }) + "\n"), 25000000000);
+  // No judge, or a log without a usage event.
+  assert.equal(parseJudgeNanoAiu(null), null);
+  assert.equal(parseJudgeNanoAiu(ev("session.start", {})), null);
 });

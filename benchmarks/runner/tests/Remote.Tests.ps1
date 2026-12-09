@@ -69,6 +69,9 @@ function Read-GenericCredential { }"
         $d.lastBoot | Should -BeOfType [datetime]
         $d.session.thisSessionId | Should -Not -BeNullOrEmpty
         $d.PSObject.Properties.Name | Should -Contain 'remoteDesktop'
+        # This box home has no benchmark .NET, so the entry names its folder and lists nothing.
+        $d.benchDotnet.root | Should -Be (Join-Path $BoxHome 'dotnet')
+        @($d.benchDotnet.runtimes).Count | Should -Be 0
     }
     It 'starts a dev run on the box, in its own desktop session, with the box''s shard' {
         Invoke-Remote @('start', '-Dev', '-Label', 'smoke', '-Scenario', 'calc', '-Trials', '1', '-Ref', $FakeHead) | Out-Null
@@ -350,5 +353,140 @@ Describe 'Exporting a run shard remotely' {
         $ack = Send-Raw ([ordered]@{ runId = '..\box-home'; shard = 1 })
         $ack.ok | Should -BeFalse
         $ack.message | Should -Match "isn't a run folder name"
+    }
+}
+Describe 'UI-check replay started remotely' {
+    BeforeAll {
+        Invoke-Poll | Out-Null
+        Remove-Item (Join-Path $BoxHome 'active-run.json') -ErrorAction SilentlyContinue
+        New-Item -ItemType Directory -Force (Join-Path $FakeRepo 'benchmarks\runner') | Out-Null
+        Copy-Item (Join-Path $Bench 'runner\replay-job.ps1') (Join-Path $FakeRepo 'benchmarks\runner\replay-job.ps1') -Force
+        Copy-Item (Join-Path $Bench 'runner\lib') (Join-Path $FakeRepo 'benchmarks\runner') -Recurse -Force
+        # A fake origin: one commit without the replay script, then one with a stub that writes the two result files.
+        $script:Origin = Join-Path $TestDrive 'origin'
+        New-Item -ItemType Directory -Force (Join-Path $Origin 'benchmarks\actions') | Out-Null
+        & git -C $Origin init -q; & git -C $Origin config uploadpack.allowAnySHA1InWant true
+        Set-Content (Join-Path $Origin 'README.md') 'origin'
+        & git -C $Origin add -A; & git -C $Origin -c user.email=t@t -c user.name=t commit -q -m 'no replay script'
+        $script:NoScript = (& git -C $Origin rev-parse HEAD).Trim()
+        Set-Content (Join-Path $Origin 'benchmarks\actions\replay-ui-checks.ps1') @"
+param([string]`$Out, [string]`$Label, [int[]]`$Cores, [int]`$Repeat, [string]`$DotnetDir, [string]`$WinappDir)
+New-Item -ItemType Directory -Force `$Out | Out-Null
+Set-Content (Join-Path `$Out 'replay.jsonl') ('{"label":"' + `$Label + '","cores":"' + (`$Cores -join ',') + '","repeat":' + `$Repeat + '}')
+Set-Content (Join-Path `$Out 'replay.md') '# Replay'
+"replayed `$Label cores `$(`$Cores -join ',') x `$Repeat"
+"@
+        & git -C $Origin add -A; & git -C $Origin -c user.email=t@t -c user.name=t commit -q -m 'replay script'
+        $script:WithScript = (& git -C $Origin rev-parse HEAD).Trim()
+        & git -C $FakeRepo remote remove origin 2>$null; & git -C $FakeRepo remote add origin $Origin
+        function Send-Replay($CmdArgs) {
+            [ordered]@{ id = [guid]::NewGuid().ToString('n'); action = 'replay'; args = $CmdArgs; at = (Get-Date).ToUniversalTime().ToString('o') } | ConvertTo-Json | Set-Content (Join-Path $Control 'boxes\box-1\command.json')
+            Invoke-Poll | Out-Null
+            Get-Content -Raw (Join-Path $Control 'boxes\box-1\ack.json') | ConvertFrom-Json
+        }
+    }
+
+    It 'runs the replay from a separate worktree, copies its results, removes the worktree and leaves the checkout alone' {
+        $head = (& git -C $FakeRepo rev-parse HEAD).Trim()
+        Invoke-Remote @('replay', '-Box', 'box-1', '-Ref', $WithScript, '-Label', 'hosted', '-Cores', '0,4', '-Repeat', '2') | Out-Null
+        Invoke-Poll | Out-Null
+        $ack = Get-Content -Raw (Join-Path $Control 'boxes\box-1\ack.json') | ConvertFrom-Json
+        $ack.ok | Should -BeTrue -Because $ack.message
+        $report = Join-Path $Control 'reports\box-1-replay-hosted.md'
+        $deadline = (Get-Date).AddSeconds(90)
+        while (-not (Test-Path $report) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 300 }
+        $text = Get-Content -Raw $report
+        $text | Should -Match 'Replay hosted on box-1: PASSED'
+        $text | Should -Match 'Replay worktree removed: yes'
+        $text | Should -Match 'Box checkout HEAD unchanged: yes'
+        $text | Should -Match 'replayed box-1 cores 0,4 x 2'
+        Get-Content -Raw (Join-Path $Control 'reports\box-1-replay-hosted\replay.jsonl') | Should -Match '"cores":"0,4","repeat":2'
+        Join-Path $Control 'reports\box-1-replay-hosted\replay.md' | Should -Exist
+        Join-Path $BoxHome 'replay-src' | Should -Not -Exist
+        @(& git -C $FakeRepo worktree list) | Should -HaveCount 1
+        (& git -C $FakeRepo rev-parse HEAD).Trim() | Should -Be $head
+    }
+
+    It 'refuses a commit without the replay script, and removes the worktree it made' {
+        $ack = Send-Replay ([ordered]@{ label = 'x'; ref = $NoScript; cores = @(0); repeat = 1 })
+        $ack.ok | Should -BeFalse
+        $ack.message | Should -Match 'has no benchmarks\\actions\\replay-ui-checks\.ps1'
+        Join-Path $BoxHome 'replay-src' | Should -Not -Exist
+    }
+
+    It 'refuses a label with characters a folder name can''t safely use' {
+        $ack = Send-Replay ([ordered]@{ label = '..\x'; ref = $WithScript; cores = @(0); repeat = 1 })
+        $ack.ok | Should -BeFalse
+        $ack.message | Should -Match 'may use only letters'
+    }
+
+    It 'refuses while another job is running' {
+        $runDir = Join-Path $BoxHome 'runs\busy-replay'; New-Item -ItemType Directory -Force $runDir | Out-Null
+        [ordered]@{ runId = 'dev-x'; shard = 1; runDir = $runDir; pid = $PID } | ConvertTo-Json | Set-Content (Join-Path $BoxHome 'active-run.json')
+        try { (Send-Replay ([ordered]@{ label = 'y'; ref = $WithScript; cores = @(0); repeat = 1 })).message | Should -Match '^Busy' }
+        finally { Remove-Item (Join-Path $BoxHome 'active-run.json') }
+    }
+}
+Describe 'Remote jobs from a bundle in the private control folder' {
+    BeforeAll {
+        Invoke-Poll | Out-Null
+        Remove-Item (Join-Path $BoxHome 'active-run.json') -ErrorAction SilentlyContinue
+        & git -C $FakeRepo checkout -q --detach $FakeHead
+        function New-Commit([string]$Name) {
+            $d = Join-Path $TestDrive $Name; & git clone -q $FakeRepo $d 2>$null; Set-Content (Join-Path $d "$Name.txt") $Name
+            & git -C $d add -A; & git -C $d -c user.email=t@t -c user.name=t commit -q -m $Name; return $d
+        }
+        # A pushed commit on a fake origin, and a held-out commit that exists only in a bundle.
+        $script:Pushed = New-Commit 'pushed'; $script:PushedSha = (& git -C $Pushed rev-parse HEAD).Trim()
+        & git -C $Pushed config uploadpack.allowAnySHA1InWant true
+        & git -C $FakeRepo remote remove origin 2>$null; & git -C $FakeRepo remote add origin $Pushed
+        $held = New-Commit 'held'; $script:HeldSha = (& git -C $held rev-parse HEAD).Trim()
+        New-Item -ItemType Directory -Force (Join-Path $Control 'bundles') | Out-Null
+        & git -C $held bundle create -q (Join-Path $Control 'bundles\batch2.bundle') HEAD --branches 2>$null
+        function Wait-Job {
+            $deadline = (Get-Date).AddSeconds(60)
+            $a = Get-Content -Raw (Join-Path $BoxHome 'active-run.json') | ConvertFrom-Json
+            while (-not (Test-Path (Join-Path $a.runDir 'finished.json')) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 300 }
+        }
+        function Send-Validate($CmdArgs) {
+            [ordered]@{ id = [guid]::NewGuid().ToString('n'); action = 'validate'; args = $CmdArgs; at = (Get-Date).ToUniversalTime().ToString('o') } | ConvertTo-Json | Set-Content (Join-Path $Control 'boxes\box-1\command.json')
+            Invoke-Poll | Out-Null
+            Get-Content -Raw (Join-Path $Control 'boxes\box-1\ack.json') | ConvertFrom-Json
+        }
+    }
+    AfterAll { & git -C $FakeRepo checkout -q --detach $FakeHead }
+
+    It 'checks out the bundle''s commit' {
+        Invoke-Remote @('validate', '-Box', 'box-1', '-Suite', 'tasks', '-Label', 'b2', '-Bundle', 'batch2.bundle', '-Ref', $HeldSha) | Out-Null
+        (Get-Content -Raw (Join-Path $Control 'boxes\box-1\command.json') | ConvertFrom-Json).args.bundle | Should -Be 'batch2.bundle'
+        Invoke-Poll | Out-Null
+        $ack = Get-Content -Raw (Join-Path $Control 'boxes\box-1\ack.json') | ConvertFrom-Json
+        $ack.ok | Should -BeTrue -Because $ack.message
+        (& git -C $FakeRepo rev-parse HEAD).Trim() | Should -Be $HeldSha
+        Wait-Job
+    }
+
+    It 'refuses a commit that is not a branch tip in the bundle' {
+        $ack = Send-Validate ([ordered]@{ suite = 'tasks'; label = 'b2'; ref = $PushedSha; bundle = 'batch2.bundle' })
+        $ack.ok | Should -BeFalse
+        $ack.message | Should -Be "$PushedSha isn't a branch tip in batch2.bundle."
+    }
+
+    It 'refuses a bad bundle name, on the box and before sending' {
+        (Send-Validate ([ordered]@{ suite = 'tasks'; label = 'b2'; ref = $HeldSha; bundle = '..\x.bundle' })).message | Should -Match "isn't a file name"
+        Invoke-Remote @('validate', '-Box', 'box-1', '-Suite', 'tasks', '-Label', 'b2', '-Bundle', 'x.zip', '-Ref', $HeldSha) | Should -Match 'must be a file name'
+    }
+
+    It 'refuses a bundle that is not in the control folder' {
+        (Send-Validate ([ordered]@{ suite = 'tasks'; label = 'b2'; ref = $HeldSha; bundle = 'missing.bundle' })).message | Should -Be 'No bundle missing.bundle in the control folder.'
+    }
+
+    It 'still fetches from origin without -Bundle' {
+        Invoke-Remote @('validate', '-Box', 'box-1', '-Suite', 'tasks', '-Label', 'o1', '-Ref', $PushedSha) | Out-Null
+        Invoke-Poll | Out-Null
+        $ack = Get-Content -Raw (Join-Path $Control 'boxes\box-1\ack.json') | ConvertFrom-Json
+        $ack.ok | Should -BeTrue -Because $ack.message
+        (& git -C $FakeRepo rev-parse HEAD).Trim() | Should -Be $PushedSha
+        Wait-Job
     }
 }

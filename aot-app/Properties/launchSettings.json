@@ -1,0 +1,10 @@
+{
+  "profiles": {
+    "PhotoLibrary (Package)": {
+      "commandName": "MsixPackage"
+    },
+    "PhotoLibrary (Unpackaged)": {
+      "commandName": "Project"
+    }
+  }
+}

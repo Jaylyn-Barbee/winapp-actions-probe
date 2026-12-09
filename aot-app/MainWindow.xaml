@@ -1,0 +1,115 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Window
+    x:Class="PhotoLibrary.MainWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:models="using:PhotoLibrary.Models"
+    xmlns:controls="using:PhotoLibrary.Controls">
+    <Grid Padding="12" ColumnSpacing="12">
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="260"/>
+            <ColumnDefinition Width="*"/>
+            <ColumnDefinition Width="2*"/>
+        </Grid.ColumnDefinitions>
+
+        <!-- Left: folder browser -->
+        <Grid RowSpacing="8">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="*"/>
+                <RowDefinition Height="Auto"/>
+            </Grid.RowDefinitions>
+            <Button x:Name="AddFolderButton" Content="Add folder..." HorizontalAlignment="Stretch" Click="AddFolder_Click"/>
+            <TreeView x:Name="FolderTree" Grid.Row="1" SelectionMode="Single" SelectionChanged="FolderTree_SelectionChanged"/>
+            <TextBlock x:Name="FolderStatus" Grid.Row="2" TextWrapping="Wrap" Opacity="0.7"/>
+        </Grid>
+
+        <!-- Centre: thumbnails -->
+        <Grid Grid.Column="1" RowSpacing="8">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="*"/>
+                <RowDefinition Height="Auto"/>
+            </Grid.RowDefinitions>
+
+            <StackPanel Orientation="Horizontal" Spacing="8">
+                <ComboBox x:Name="GroupBox" Header="Group by" Width="150" SelectionChanged="Filter_SelectionChanged"/>
+                <ComboBox x:Name="TagFilterBox" Header="Tag" Width="150" SelectionChanged="Filter_SelectionChanged"/>
+                <ComboBox x:Name="TypeFilterBox" Header="Type" Width="120" SelectionChanged="Filter_SelectionChanged"/>
+                <ComboBox x:Name="MonthFilterBox" Header="Month" Width="130" SelectionChanged="Filter_SelectionChanged"/>
+                <Button Content="Clear filters" VerticalAlignment="Bottom" Click="ClearFilters_Click"/>
+            </StackPanel>
+
+            <GridView x:Name="Thumbs" Grid.Row="1" SelectionMode="Extended"
+                      IsItemClickEnabled="False" SelectionChanged="Thumbs_SelectionChanged">
+                <GridView.ItemTemplate>
+                    <DataTemplate x:DataType="models:PhotoItem">
+                        <StackPanel Width="150" Spacing="4" Margin="2">
+                            <Border Width="140" Height="105" Background="#FF2A2A2A" CornerRadius="4">
+                                <Image Source="{x:Bind Thumbnail, Mode=OneWay}" Stretch="UniformToFill"/>
+                            </Border>
+                            <TextBlock Text="{x:Bind FileName}" TextTrimming="CharacterEllipsis" Width="140"/>
+                        </StackPanel>
+                    </DataTemplate>
+                </GridView.ItemTemplate>
+                <GridView.GroupStyle>
+                    <GroupStyle>
+                        <GroupStyle.HeaderTemplate>
+                            <DataTemplate x:DataType="models:PhotoGroup">
+                                <TextBlock Text="{x:Bind Key}" FontWeight="SemiBold" FontSize="15" Margin="0,8,0,4"/>
+                            </DataTemplate>
+                        </GroupStyle.HeaderTemplate>
+                    </GroupStyle>
+                </GridView.GroupStyle>
+            </GridView>
+
+            <StackPanel Grid.Row="2" Spacing="6">
+                <TextBlock x:Name="SelectionStatus" Opacity="0.7"/>
+                <Grid ColumnSpacing="8">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <TextBox x:Name="TagInput" PlaceholderText="Tags for selection, comma separated"/>
+                    <Button Grid.Column="1" Content="Add tags" Click="AddTags_Click"/>
+                </Grid>
+            </StackPanel>
+        </Grid>
+
+        <!-- Right: editing canvas and edit tools -->
+        <Grid Grid.Column="2" RowSpacing="8">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="*"/>
+                <RowDefinition Height="Auto"/>
+            </Grid.RowDefinitions>
+            <Border Background="#FF101010" CornerRadius="4">
+                <controls:PhotoCanvas x:Name="Editor"/>
+            </Border>
+
+            <StackPanel Grid.Row="1" Spacing="6">
+                <TextBlock Text="Crop (non-destructive)" FontWeight="SemiBold"/>
+                <StackPanel Orientation="Horizontal" Spacing="8">
+                    <ComboBox x:Name="CropPresetBox" Width="150"/>
+                    <Button Content="Apply crop" Click="ApplyCrop_Click"/>
+                    <Button Content="Suggest crop" Click="SuggestCrop_Click"/>
+                    <Button Content="Clear crop" Click="ClearCrop_Click"/>
+                </StackPanel>
+
+                <TextBlock Text="AI editing (on-device only)" FontWeight="SemiBold"/>
+                <StackPanel Orientation="Horizontal" Spacing="8">
+                    <Button x:Name="RemoveBackgroundButton" Content="Remove background" Click="RemoveBackground_Click"/>
+                    <ToggleButton x:Name="BrushToggle" Content="Paint inpaint mask" Click="BrushToggle_Click"/>
+                    <Button x:Name="InpaintButton" Content="Inpaint painted area" Click="Inpaint_Click"/>
+                    <Button Content="Clear mask" Click="ClearMask_Click"/>
+                </StackPanel>
+                <TextBlock x:Name="AiStatus" TextWrapping="Wrap" Opacity="0.8"/>
+
+                <StackPanel Orientation="Horizontal" Spacing="8">
+                    <Button Content="Fit to view" Click="Fit_Click"/>
+                    <Button Content="Reset all edits" Click="ResetEdits_Click"/>
+                    <TextBlock x:Name="EditStatus" VerticalAlignment="Center" Opacity="0.7"/>
+                </StackPanel>
+            </StackPanel>
+        </Grid>
+    </Grid>
+</Window>

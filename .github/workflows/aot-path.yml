@@ -1,0 +1,102 @@
+name: AOT path-length probe
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 10.0.404
+
+      - name: Install winapp CLI v0.8.0
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $dir = 'C:\winapp-cli'
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          gh release download v0.8.0 --repo microsoft/winappCli --pattern 'winappcli-x64.zip' --dir $dir
+          Expand-Archive "$dir\winappcli-x64.zip" -DestinationPath $dir -Force
+          $exe = Get-ChildItem $dir -Recurse -Filter winapp.exe | Select-Object -First 1
+          Add-Content $env:GITHUB_PATH $exe.DirectoryName
+          & $exe.FullName --version
+          $dm = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock' -ErrorAction SilentlyContinue
+          "DevMode AllowDevelopmentWithoutDevLicense=$($dm.AllowDevelopmentWithoutDevLicense)"
+          "LongPathsEnabled=$((Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem').LongPathsEnabled)"
+          [System.Environment]::OSVersion.VersionString
+
+      - name: Run attempts
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP 'aot-results'
+          New-Item -ItemType Directory -Force $out | Out-Null
+          $attempts = [ordered]@{
+            long  = 'C:\winapp-bench\runs\dev-actions-48364547318-native-aot-photo-library-claude-haiku-5-5-cli-only\shard-1\attempts\row-1-1\run1\000_native-aot-photo-library\app'
+            short = 'C:\winapp-bench\runs\v0.9.0\shard-1\attempts\row-1-1\run1\000_native-aot-photo-library\app'
+          }
+          $summary = @('## AOT path-length probe', '', '| Attempt | App dir length | Exit | Error | Longest path length | Paths > 259 |', '|---|---|---|---|---|---|')
+          foreach ($name in $attempts.Keys) {
+            $app = $attempts[$name]
+            New-Item -ItemType Directory -Force $app | Out-Null
+            Copy-Item "$env:GITHUB_WORKSPACE\aot-app\*" $app -Recurse -Force
+            $csproj = Join-Path $app 'PhotoLibrary.csproj'
+            $log = Join-Path $out "$name-run.txt"
+            $start = Get-Date
+            "COMMAND: winapp run $csproj --aot -c Release --arch x64 --detach --json" | Set-Content $log
+            & winapp run $csproj --aot -c Release --arch x64 --detach --json *>&1 | Tee-Object -FilePath $log -Append
+            $exit = $LASTEXITCODE
+            "EXIT: $exit" | Tee-Object -FilePath $log -Append
+
+            $files = Get-ChildItem -LiteralPath $app -Recurse -File -Force -ErrorAction SilentlyContinue
+            $over = @($files | Where-Object { $_.FullName.Length -gt 259 })
+            $top = $files | Sort-Object { $_.FullName.Length } -Descending | Select-Object -First 10
+            $plog = Join-Path $out "$name-paths.txt"
+            "App dir: $app (length $($app.Length))" | Set-Content $plog
+            "Files: $($files.Count); paths > 259: $($over.Count)" | Add-Content $plog
+            "--- 10 longest ---" | Add-Content $plog
+            $top | ForEach-Object { "{0}`t{1}" -f $_.FullName.Length, $_.FullName } | Add-Content $plog
+            "--- all > 259 ---" | Add-Content $plog
+            $over | ForEach-Object { "{0}`t{1}" -f $_.FullName.Length, $_.FullName } | Add-Content $plog
+            "--- relative path lengths of 10 longest (from app dir) ---" | Add-Content $plog
+            $top | ForEach-Object { $r = $_.FullName.Substring($app.Length); "{0}`t{1}" -f $r.Length, $r } | Add-Content $plog
+            Get-Content $plog
+
+            $pkgs = @(Get-AppxPackage | Where-Object { $_.InstallLocation -and $_.InstallLocation.StartsWith($app, 'OrdinalIgnoreCase') })
+            "Registered packages from this dir: $($pkgs.PackageFullName -join ', ')" | Tee-Object -FilePath $log -Append
+
+            if ($exit -ne 0) {
+              $elog = Join-Path $out "$name-appxlog.txt"
+              try { Get-AppxLog -All | Select-Object -First 40 | Format-List TimeCreated, Id, Message | Out-String -Width 400 | Set-Content $elog } catch { "Get-AppxLog failed: $_" | Set-Content $elog }
+              Get-WinEvent -LogName 'Microsoft-Windows-AppXDeploymentServer/Operational' -MaxEvents 200 -ErrorAction SilentlyContinue |
+                Where-Object { $_.TimeCreated -ge $start.AddSeconds(-5) -and $_.LevelDisplayName -in 'Error','Warning' } |
+                Format-List TimeCreated, Id, LevelDisplayName, Message | Out-String -Width 400 | Add-Content $elog
+              Get-Content $elog
+            }
+
+            $errLine = (Get-Content $log | Select-String -Pattern 'error|fail|0x8' | Select-Object -First 1).Line
+            if ($errLine) { $errLine = ($errLine -replace '\|', '/').Trim(); if ($errLine.Length -gt 160) { $errLine = $errLine.Substring(0,160) } }
+            $longest = if ($top) { $top[0].FullName.Length } else { 0 }
+            $summary += "| $name | $($app.Length) | $exit | $errLine | $longest | $($over.Count) |"
+
+            # cleanup between attempts
+            Get-Process | Where-Object { $_.Path -and $_.Path.StartsWith($app, 'OrdinalIgnoreCase') } | ForEach-Object { Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue }
+            foreach ($p in $pkgs) { Remove-AppxPackage -Package $p.PackageFullName -ErrorAction SilentlyContinue }
+            Start-Sleep -Seconds 3
+          }
+          $summary | Add-Content $env:GITHUB_STEP_SUMMARY
+          $summary
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: aot-path-results
+          path: ${{ runner.temp }}/aot-results

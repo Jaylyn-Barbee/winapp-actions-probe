@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<UserControl
+    x:Class="PhotoLibrary.Controls.PhotoCanvas"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+    xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+    mc:Ignorable="d">
+    <Grid x:Name="Viewport"
+          Background="#FF161616"
+          SizeChanged="Viewport_SizeChanged"
+          PointerWheelChanged="Viewport_PointerWheelChanged"
+          PointerPressed="Viewport_PointerPressed"
+          PointerMoved="Viewport_PointerMoved"
+          PointerReleased="Viewport_PointerReleased"
+          PointerCanceled="Viewport_PointerReleased"
+          PointerCaptureLost="Viewport_PointerReleased">
+        <TextBlock x:Name="Placeholder"
+                   Text="Select a photo to open it here."
+                   Foreground="#FF9A9A9A"
+                   HorizontalAlignment="Center"
+                   VerticalAlignment="Center"/>
+        <Grid x:Name="Layer"
+              HorizontalAlignment="Left"
+              VerticalAlignment="Top"
+              Visibility="Collapsed">
+            <Grid.RenderTransform>
+                <TransformGroup>
+                    <ScaleTransform x:Name="ZoomScale"/>
+                    <TranslateTransform x:Name="Translate"/>
+                </TransformGroup>
+            </Grid.RenderTransform>
+            <Image x:Name="Picture" Stretch="Fill"/>
+            <Canvas x:Name="Overlay"/>
+        </Grid>
+    </Grid>
+</UserControl>

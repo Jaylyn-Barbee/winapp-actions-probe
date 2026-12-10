@@ -11,6 +11,7 @@ jobs:
         with:
           name: shard-1
           path: a.txt
+          overwrite: true
       - run: exit 1
         if: github.run_attempt == 1
   collect:

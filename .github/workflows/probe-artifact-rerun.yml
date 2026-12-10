@@ -9,7 +9,18 @@ jobs:
       - run: echo "attempt ${{ github.run_attempt }}" > a.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: same-name
+          name: shard-1
           path: a.txt
       - run: exit 1
         if: github.run_attempt == 1
+  collect:
+    needs: up
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: shard-*
+          merge-multiple: true
+          path: shards
+      - run: ls -la shards; cat shards/a.txt
